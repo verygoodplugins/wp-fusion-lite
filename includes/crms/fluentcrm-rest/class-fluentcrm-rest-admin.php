@@ -440,11 +440,17 @@ class WPF_FluentCRM_REST_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$url        = isset( $_POST['fluentcrm_rest_url'] ) ? esc_url_raw( wp_unslash( $_POST['fluentcrm_rest_url'] ) ) : '';
 		$username   = isset( $_POST['fluentcrm_rest_username'] ) ? sanitize_text_field( wp_unslash( $_POST['fluentcrm_rest_username'] ) ) : '';
 		$password   = isset( $_POST['fluentcrm_rest_password'] ) ? sanitize_text_field( wp_unslash( $_POST['fluentcrm_rest_password'] ) ) : '';
 		$tag_format = isset( $_POST['fluentcrm_tag_format'] ) ? sanitize_text_field( wp_unslash( $_POST['fluentcrm_tag_format'] ) ) : '';
+
+		if ( empty( $url ) || empty( $username ) || empty( $password ) ) {
+			wp_send_json_error( __( 'The URL, username and application password are all required.', 'wp-fusion-lite' ) );
+		}
+
 		$connection = $this->crm->connect( $url, $username, $password, true );
 
 		if ( is_wp_error( $connection ) ) {

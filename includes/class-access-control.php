@@ -66,6 +66,8 @@ class WPF_Access_Control {
 	 */
 	public function __construct() {
 
+		add_filter( 'map_meta_cap', array( $this, 'protect_settings_meta' ), 10, 4 );
+
 		// Apply tags on view scripts
 		add_action( 'wp_enqueue_scripts', array( $this, 'apply_tags_on_view' ) );
 
@@ -91,15 +93,60 @@ class WPF_Access_Control {
 		add_filter( 'wpf_redirect_post_id', array( $this, 'protect_blog_index' ) );
 
 		// Cache the access
-		add_filter( 'wpf_user_can_access', array( $this, 'cache_can_access' ), 100, 3 );
 		add_action( 'wpf_tags_modified', array( $this, 'clear_access_cache' ) );
 		add_action( 'wpf_started_auto_login', array( $this, 'clear_access_cache' ) );
+		add_action( 'set_current_user', array( $this, 'clear_access_cache' ) );
 
 		// Protect post types
 		add_filter( 'wpf_post_access_meta', array( $this, 'check_post_type' ), 10, 2 );
 
-		// Protect REST API responses.
-		add_filter( 'rest_prepare_post', array( $this, 'protect_rest_content_response' ), 10, 2 );
+		// Protect REST API responses, for the existing post types and for those that are registered later.
+		foreach ( get_post_types() as $post_type ) {
+			$this->protect_post_type_in_rest( $post_type );
+		}
+
+		add_action( 'registered_post_type', array( $this, 'protect_post_type_in_rest' ) );
+		add_filter( 'rest_prepare_comment', array( $this, 'protect_rest_comment_response' ), 100, 2 );
+
+		// Protect the embed data, which SEO plugins add a description to.
+		add_filter( 'oembed_response_data', array( $this, 'protect_embed_data' ), 100, 2 );
+
+		// Protect feeds. Not in template_redirect(), since archives and other plugins can end that early.
+		add_filter( 'the_content_feed', array( $this, 'restrict_rss_feed_content' ) );
+		add_filter( 'the_excerpt_rss', array( $this, 'restrict_rss_feed_excerpt' ) );
+		add_filter( 'rss_enclosure', array( $this, 'restrict_rss_feed_enclosure' ) );
+		add_filter( 'atom_enclosure', array( $this, 'restrict_rss_feed_enclosure' ) );
+		add_action( 'wp', array( $this, 'restrict_comment_feed' ) );
+
+		// Protect comments.
+		add_filter( 'the_comments', array( $this, 'hide_restricted_comments' ) );
+		add_filter( 'woocommerce_cached_widget_id', array( $this, 'separate_widget_cache' ) );
+		add_filter( 'widget_update_callback', array( $this, 'clear_widget_cache' ), 10, 4 );
+		add_filter( 'comments_open', array( $this, 'restrict_comment_submission' ), 10, 2 );
+
+		// Protect events in The Events Calendar, which has its own REST API, structured data, and calendar exports.
+		foreach ( array( 'event', 'venue', 'organizer' ) as $type ) {
+			add_filter( "tribe_rest_{$type}_data", array( $this, 'protect_event_rest_data' ), 100, 2 );
+		}
+
+		foreach ( array( 'event', 'place', 'person' ) as $type ) {
+			add_filter( "tribe_json_ld_{$type}_object", array( $this, 'protect_event_structured_data' ), 100, 3 );
+		}
+
+		add_filter( 'tribe_events_views_v2_should_cache_html', array( $this, 'protect_calendar_cache' ), 100 );
+		add_filter( 'tribe_events_views_v2_cache_html_key', array( $this, 'rename_calendar_cache' ), 100 );
+		add_action( 'tribe_events_ical_before', array( $this, 'protect_calendar_export' ) );
+		add_filter( 'tec_views_v2_single_event_gcal_link_parameters', array( $this, 'protect_google_calendar_link' ), 100, 2 );
+		add_filter( 'tec_events_ical_outlook_include_event_description', array( $this, 'protect_outlook_calendar_link' ), 100 );
+		add_filter( 'tec_events_virtual_export_should_show', array( $this, 'protect_virtual_event_link' ), 100, 2 );
+		add_filter( 'tribe_events_virtual_show_virtual_content', array( $this, 'protect_virtual_event_link' ), 100, 2 );
+		add_filter( 'tec_events_virtual_show_virtual_content', array( $this, 'protect_virtual_event_link' ), 100, 2 );
+
+		// Protect content in WPGraphQL.
+		add_filter( 'graphql_return_field_from_model', array( $this, 'protect_graphql_field' ), 100, 4 );
+		add_filter( 'graphql_resolve_field', array( $this, 'protect_graphql_product_meta' ), 100, 7 );
+		add_filter( 'graphql_data_is_private', array( $this, 'protect_graphql_comment' ), 100, 3 );
+		add_filter( 'wpgraphql_content_blocks_resolver_content', array( $this, 'protect_graphql_blocks' ), 100, 2 );
 
 		// Page / post / widget access control
 		add_action( 'template_redirect', array( $this, 'template_redirect' ), 15 );
@@ -129,14 +176,45 @@ class WPF_Access_Control {
 
 
 	/**
+	 * Keeps WP Fusion's post settings out of the Custom Fields box and XML-RPC, where anyone who
+	 * can edit a post could set them without the checks in our own forms.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string[] $caps    The capabilities the user needs.
+	 * @param string   $cap     The capability being checked.
+	 * @param int      $user_id The user ID.
+	 * @param array    $args    The post ID and meta key.
+	 * @return string[] The capabilities the user needs.
+	 */
+	public function protect_settings_meta( $caps, $cap, $user_id, $args ) {
+
+		// Matches wpf-settings, wpf_settings_event, wpf_ticket_settings and so on, and wpf-séttings, which
+		// is the same key to the database. Meta that is registered with its own rules is left alone.
+		if ( in_array( $cap, array( 'add_post_meta', 'edit_post_meta', 'delete_post_meta' ), true ) && ! empty( $args[1] )
+			&& preg_match( '/^wpf[-_](.*settings|woo_addons)/i', remove_accents( $args[1] ) )
+			&& ! has_filter( "auth_post_meta_{$args[1]}" )
+			&& ! has_filter( "auth_post_meta_{$args[1]}_for_" . get_post_type( $args[0] ) ) ) {
+			$caps[] = 'manage_options';
+		}
+
+		return $caps;
+	}
+
+	/**
 	 * Gets the post access settings.
 	 *
 	 * @since 3.37.26
 	 *
-	 * @param int $post_id The post ID.
+	 * @param int    $post_id     The post ID.
+	 * @param string $object_type What the ID belongs to, see user_can_access().
 	 * @return array The access settings.
 	 */
-	public function get_post_access_meta( $post_id ) {
+	public function get_post_access_meta( $post_id, $object_type = 'post' ) {
+
+		if ( 'post' !== $object_type ) {
+			return wp_parse_args( apply_filters( "wpf_{$object_type}_access_meta", array(), $post_id ), WPF_Admin_Interfaces::$meta_box_defaults );
+		}
 
 		$settings = wp_parse_args( get_post_meta( $post_id, 'wpf-settings', true ), WPF_Admin_Interfaces::$meta_box_defaults );
 		$settings = apply_filters( 'wpf_post_access_meta', $settings, $post_id ); // also see WPF_Access_Control::check_post_type().
@@ -181,13 +259,19 @@ class WPF_Access_Control {
 	/**
 	 * Checks if a user can access a given post.
 	 *
-	 * @since  1.0.0
+	 * Things that aren't posts, like BuddyPress groups, have IDs that can be the
+	 * same as the ID of an unrelated post. With their own object type they only
+	 * get the rules from the wpf_{$object_type}_access_meta filter.
 	 *
-	 * @param  int       $post_id The post ID.
-	 * @param  int|false $user_id The user identifier, or false for current user.
+	 * @since  1.0.0
+	 * @since  3.48.4 Added the $object_type parameter.
+	 *
+	 * @param  int       $post_id     The post ID.
+	 * @param  int|false $user_id     The user identifier, or false for current user.
+	 * @param  string    $object_type What the ID belongs to, if it's not a post.
 	 * @return bool      Whether or not a user can access the content.
 	 */
-	public function user_can_access( $post_id, $user_id = false ) {
+	public function user_can_access( $post_id, $user_id = false, $object_type = 'post' ) {
 
 		if ( empty( $post_id ) ) {
 			return true;
@@ -202,13 +286,17 @@ class WPF_Access_Control {
 			$user_id = wpf_get_current_user_id();
 		}
 
+		$is_post = 'post' === $object_type;
+
 		// Allow inheriting protections from another post.
 
-		$post_id = apply_filters( 'wpf_user_can_access_post_id', $post_id );
+		if ( $is_post ) {
+			$post_id = apply_filters( 'wpf_user_can_access_post_id', $post_id );
+		}
 
 		// Use the cache if we're checking for the current user.
 
-		if ( wpf_get_current_user_id() === $user_id ) {
+		if ( $is_post && wpf_get_current_user_id() === $user_id ) {
 
 			if ( isset( $this->can_access_posts[ $post_id ] ) ) {
 				return $this->can_access_posts[ $post_id ];
@@ -217,12 +305,12 @@ class WPF_Access_Control {
 
 		$can_access = true;
 
-		if ( ! $this->user_can_access_term( $post_id, $user_id ) ) {
+		if ( $is_post && ! $this->user_can_access_term( $post_id, $user_id ) ) {
 
 			// See if taxonomy restrictions are in effect.
 			$can_access = false;
 
-		} elseif ( ! $this->user_can_access_post_type( get_post_type( $post_id ), $user_id ) ) {
+		} elseif ( $is_post && ! $this->user_can_access_post_type( get_post_type( $post_id ), $user_id ) ) {
 
 			// See if post type restrictions are in effect.
 			$can_access = false;
@@ -233,7 +321,7 @@ class WPF_Access_Control {
 
 			// If we passed for the post type and terms, we can check the setting on the individual post.
 
-			$settings = $this->get_post_access_meta( $post_id );
+			$settings = $this->get_post_access_meta( $post_id, $object_type );
 
 			if ( empty( array_filter( $settings ) ) ) {
 
@@ -284,7 +372,7 @@ class WPF_Access_Control {
 				wpf_get_tags( $user_id, true );
 				$this->refreshed_tags = true;
 
-				$can_access = $this->user_can_access( $post_id, $user_id );
+				$can_access = $this->user_can_access( $post_id, $user_id, $object_type );
 
 			}
 		}
@@ -293,20 +381,24 @@ class WPF_Access_Control {
 		 * Determine whether a user can access a post.
 		 *
 		 * @since 1.0.0
+		 * @since 3.48.4 Added the $object_type parameter.
 		 *
 		 * @link  https://wpfusion.com/documentation/filters/wpf_user_can_access/
 		 *
-		 * @param bool  $can_access Whether or not the user can access the post.
-		 * @param int   $user_id    The user ID.
-		 * @param int   $post_id    The post ID.
+		 * @param bool   $can_access  Whether or not the user can access the post.
+		 * @param int    $user_id     The user ID.
+		 * @param int    $post_id     The post ID.
+		 * @param string $object_type What the ID belongs to, "post" or for example "bp_group".
 		 */
 
-		$can_access = apply_filters( 'wpf_user_can_access', $can_access, $user_id, $post_id );
+		$can_access = apply_filters( 'wpf_user_can_access', $can_access, $user_id, $post_id, $object_type );
 
 		// Cache the result for cases where we need to check the same post ID in
 		// a single page load, this will save a few database hits.
 
-		$this->cache_can_access( $can_access, $user_id, $post_id );
+		if ( $is_post ) {
+			$this->cache_can_access( $can_access, $user_id, $post_id );
+		}
 
 		return $can_access;
 	}
@@ -807,7 +899,7 @@ class WPF_Access_Control {
 
 		} elseif ( is_feed() ) {
 
-			add_filter( 'the_content_feed', array( $this, 'restrict_rss_feed_content' ) );
+			return true; // Each post is checked in restrict_rss_feed_content().
 
 		} else {
 
@@ -909,6 +1001,227 @@ class WPF_Access_Control {
 		}
 
 		return $content;
+	}
+
+	/**
+	 * Hides generated excerpts of restricted posts in feeds.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $excerpt The excerpt.
+	 * @return string The excerpt.
+	 */
+	public function restrict_rss_feed_excerpt( $excerpt ) {
+
+		global $post;
+
+		if ( is_a( $post, 'WP_Post' ) && ! $this->user_can_access( $post->ID ) ) {
+			return $this->get_restricted_excerpt( $excerpt, $post, 'feed' );
+		}
+
+		return $excerpt;
+	}
+
+	/**
+	 * Hides the media files of restricted posts in feeds.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $enclosure The enclosure tag.
+	 * @return string The enclosure tag, or an empty string.
+	 */
+	public function restrict_rss_feed_enclosure( $enclosure ) {
+
+		global $post;
+
+		if ( is_a( $post, 'WP_Post' ) && ! $this->user_can_access( $post->ID ) ) {
+			return '';
+		}
+
+		return $enclosure;
+	}
+
+	/**
+	 * Removes comments on restricted posts from comment feeds.
+	 *
+	 * WordPress loads these without a comment query, so the_comments doesn't run.
+	 *
+	 * @since 3.48.4
+	 */
+	public function restrict_comment_feed() {
+
+		global $wp_query;
+
+		if ( is_comment_feed() && ! empty( $wp_query->comments ) ) {
+			$wp_query->comments      = $this->hide_restricted_comments( $wp_query->comments );
+			$wp_query->comment_count = count( $wp_query->comments );
+		}
+	}
+
+	/**
+	 * Removes comments on restricted posts from comment lists.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $comments The comments.
+	 * @return array The comments.
+	 */
+	public function hide_restricted_comments( $comments ) {
+
+		if ( ( is_admin() && ! wp_doing_ajax() ) || defined( 'DOING_CRON' ) || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+			return $comments;
+		}
+
+		if ( doing_filter( 'wpf_user_can_access' ) ) {
+			return $comments; // Something needs the comments to check the access.
+		}
+
+		return array_values( array_filter( $comments, array( $this, 'is_comment_visible' ) ) );
+	}
+
+	/**
+	 * Keeps the product and review widgets that a member sees out of the saved copy for visitors.
+	 *
+	 * WooCommerce saves one copy of these for everyone, so visitors would get a member's reviews of
+	 * restricted products. What a member can see depends on too much to save it, so their copy is
+	 * deleted before every use.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $widget_id The cache key of the widget.
+	 * @return string The cache key.
+	 */
+	public function separate_widget_cache( $widget_id ) {
+
+		// WooCommerce clears the visitors' copy during these actions.
+		if ( ! wpf_is_user_logged_in() || doing_action( 'save_post' ) || doing_action( 'deleted_post' ) || doing_action( 'switch_theme' ) ) {
+			return $widget_id;
+		}
+
+		$widget_id .= '-wpf-' . wpf_get_current_user_id();
+
+		wp_cache_delete( $widget_id, 'widget' );
+
+		return $widget_id;
+	}
+
+	/**
+	 * Clears the visitors' copy of a WooCommerce widget when its settings are saved.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array     $instance     The new settings.
+	 * @param array     $new_instance The submitted settings.
+	 * @param array     $old_instance The old settings.
+	 * @param WP_Widget $widget       The widget.
+	 * @return array The new settings.
+	 */
+	public function clear_widget_cache( $instance, $new_instance, $old_instance, $widget ) {
+
+		if ( is_callable( array( $widget, 'flush_widget_cache' ) ) ) {
+			remove_filter( 'woocommerce_cached_widget_id', array( $this, 'separate_widget_cache' ) );
+			$widget->flush_widget_cache();
+			add_filter( 'woocommerce_cached_widget_id', array( $this, 'separate_widget_cache' ) );
+		}
+
+		return $instance;
+	}
+
+	/**
+	 * Closes restricted posts for new comments.
+	 *
+	 * Only when a comment is submitted, so the status that themes show in lists of posts doesn't change.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param bool $open    Whether comments are open.
+	 * @param int  $post_id The post ID.
+	 * @return bool Whether comments are open.
+	 */
+	public function restrict_comment_submission( $open, $post_id ) {
+
+		global $pagenow;
+
+		$is_submission = in_array( $pagenow, array( 'wp-comments-post.php', 'xmlrpc.php' ), true )
+			|| ( defined( 'REST_REQUEST' ) && REST_REQUEST )
+			|| ( function_exists( 'is_graphql_request' ) && is_graphql_request() );
+
+		if ( $is_submission ) {
+			return $open && $this->can_read_content( $post_id );
+		}
+
+		return $open;
+	}
+
+	/**
+	 * Whether the current user can read a post, because they have access or because they can edit it.
+	 *
+	 * An editor without access has to get the content in the block editor, or saving would erase it.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $post_id The post ID.
+	 * @return bool Whether the user can read the content.
+	 */
+	private function can_read_content( $post_id ) {
+		return $this->user_can_access( $post_id ) || current_user_can( 'edit_post', $post_id );
+	}
+
+	/**
+	 * Whether the current user can read a comment.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param WP_Comment $comment The comment.
+	 * @return bool Whether the comment can be shown.
+	 */
+	private function is_comment_visible( $comment ) {
+
+		// Other types are left alone. Some plugins store data as comments, for example the course progress in Sensei.
+		$hide = in_array( $comment->comment_type, array( '', 'comment', 'review', 'pingback', 'trackback' ), true )
+			&& ! $this->can_read_content( (int) $comment->comment_post_ID )
+			&& ! current_user_can( 'moderate_comments' );
+
+		/**
+		 * Filters whether a comment is hidden because the user can't access its post.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param bool       $hide    Whether to hide the comment.
+		 * @param WP_Comment $comment The comment.
+		 */
+		return ! apply_filters( 'wpf_hide_restricted_comment', $hide, $comment );
+	}
+
+	/**
+	 * Gets the excerpt to show for a restricted post.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string  $excerpt The excerpt from WordPress.
+	 * @param WP_Post $post    The post.
+	 * @param string  $context Where it's shown: "rest", "feed", "embed", "structured_data" or "graphql".
+	 * @return string The excerpt.
+	 */
+	private function get_restricted_excerpt( $excerpt, $post, $context ) {
+
+		// Without a typed excerpt (or with only spaces) WordPress makes one from the content, at any length in the REST API.
+		if ( empty( trim( $post->post_excerpt ) ) ) {
+			$excerpt = '';
+		}
+
+		/**
+		 * Filters the excerpt of a restricted post outside of its own page, for example in feeds and API responses.
+		 *
+		 * Return an empty string to hide typed excerpts, or a teaser of your own for posts without one.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param string  $excerpt The excerpt the author typed, or an empty string if there isn't one.
+		 * @param WP_Post $post    The post.
+		 * @param string  $context Where it's shown: "rest", "feed", "embed", "structured_data" or "graphql".
+		 */
+		return apply_filters( 'wpf_restricted_excerpt', $excerpt, $post, $context );
 	}
 
 	/**
@@ -1783,17 +2096,404 @@ class WPF_Access_Control {
 	}
 
 	/**
+	 * Protects the REST API responses of a post type.
+	 *
+	 * Plugins can also serve types that are not shown in REST, so this runs for all of them.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $post_type The post type.
+	 */
+	public function protect_post_type_in_rest( $post_type ) {
+		add_filter( 'rest_prepare_' . $post_type, array( $this, 'protect_rest_content_response' ), 100, 2 );
+	}
+
+	/**
 	 * Protects restricted post content when accessed over the REST API.
 	 *
 	 * @since 3.42.2
 	 *
-	 * @param WP_REST_Response $data The REST response object.
-	 * @param WP_Post          $post Post object.
+	 * @param WP_REST_Response|WP_Error $response The REST response object.
+	 * @param WP_Post|object            $post     Post object, or for example a block template.
+	 * @return WP_REST_Response|WP_Error The REST response object.
 	 */
-	public function protect_rest_content_response( $data, $post ) {
+	public function protect_rest_content_response( $response, $post ) {
 
-		if ( ! $this->user_can_access( $post->ID ) ) {
-			$data->data['content']['rendered'] = '<!-- protected by WP Fusion, post ID ' . $post->ID . ' -->';
+		if ( ! is_a( $response, 'WP_REST_Response' ) || ! is_a( $post, 'WP_Post' ) || $this->can_read_content( $post->ID ) ) {
+			return $response;
+		}
+
+		$meta      = array( 'meta.footnotes', 'meta._et_pb_old_content', 'meta._elementor_data', 'meta._EventURL', 'meta._tribe_events_virtual_url' ); // The others are from Divi, Elementor and The Events Calendar.
+		$seo       = array( 'yoast_head', 'yoast_head_json' ); // These can have a description made from the content.
+		$learndash = array( 'materials', 'video_url', 'course_materials', 'lesson_materials', 'topic_materials', 'quiz_materials', 'lesson_video_url' );
+
+		/**
+		 * Filters the REST API fields that are emptied for restricted posts, in addition to the content.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param array   $fields The field names. Use "meta.{key}" for a post meta key.
+		 * @param WP_Post $post   The post.
+		 */
+		$fields = (array) apply_filters( 'wpf_rest_protected_fields', array_merge( $meta, $seo, $learndash ), $post );
+
+		$excerpt        = isset( $response->data['excerpt'] ) ? $response->data['excerpt'] : array();
+		$response->data = $this->empty_rest_fields( $response->data, array_merge( $fields, array( 'content', 'excerpt' ) ) );
+
+		if ( isset( $response->data['meta'] ) ) {
+			$response->data['meta'] = $this->empty_rest_fields( (array) $response->data['meta'], preg_filter( '/^meta\./', '', $fields ) );
+		}
+
+		if ( isset( $response->data['content']['rendered'] ) ) {
+			$response->data['content']['rendered'] = '<!-- protected by WP Fusion, post ID ' . $post->ID . ' -->';
+		}
+
+		if ( isset( $excerpt['rendered'] ) ) {
+			$response->data['excerpt']['rendered'] = $this->get_restricted_excerpt( $excerpt['rendered'], $post, 'rest' );
+		}
+
+		return $response;
+	}
+
+	/**
+	 * Protects comments on restricted posts when accessed over the REST API.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param WP_REST_Response|WP_Error $response The REST response object.
+	 * @param WP_Comment                $comment  The comment.
+	 * @return WP_REST_Response|WP_Error The REST response object.
+	 */
+	public function protect_rest_comment_response( $response, $comment ) {
+
+		if ( is_a( $response, 'WP_REST_Response' ) && ! $this->is_comment_visible( $comment ) ) {
+			$response->remove_link( 'author' );
+			$response->data = $this->empty_rest_fields( $response->data, array( 'author', 'author_name', 'author_url', 'author_avatar_urls', 'content' ) );
+		}
+
+		return $response;
+	}
+
+	/**
+	 * Hides generated descriptions of restricted posts in the data for embeds.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array          $data The embed data.
+	 * @param WP_Post|object $post The post.
+	 * @return array The embed data.
+	 */
+	public function protect_embed_data( $data, $post ) {
+
+		if ( ! empty( $data['description'] ) && is_a( $post, 'WP_Post' ) && ! $this->can_read_content( $post->ID ) ) {
+			$data['description'] = $this->get_restricted_excerpt( $data['description'], $post, 'embed' );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Protects restricted events, venues and organizers in the REST API of The Events Calendar.
+	 *
+	 * Its newer API (tec/v1) uses the WordPress post controller, see protect_rest_content_response().
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array         $data The data.
+	 * @param WP_Post|mixed $post The event, venue or organizer.
+	 * @return array The data.
+	 */
+	public function protect_event_rest_data( $data, $post ) {
+
+		if ( ! is_array( $data ) || ! is_a( $post, 'WP_Post' ) || $this->can_read_content( $post->ID ) ) {
+			return $data;
+		}
+
+		$excerpt = isset( $data['excerpt'] ) ? $data['excerpt'] : '';
+
+		foreach ( array( 'description', 'excerpt', 'virtual_url' ) as $field ) {
+			if ( isset( $data[ $field ] ) ) {
+				$data[ $field ] = '';
+			}
+		}
+
+		foreach ( array( 'custom_fields', 'meetings' ) as $field ) {
+			if ( isset( $data[ $field ] ) ) {
+				$data[ $field ] = array();
+			}
+		}
+
+		// The website of an event can be the page to join it.
+		if ( isset( $data['website'] ) && 'tribe_events' === $post->post_type ) {
+			$data['website'] = '';
+		}
+
+		if ( ! empty( $excerpt ) ) {
+			$data['excerpt'] = $this->get_restricted_excerpt( $excerpt, $post, 'rest' );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Hides generated descriptions and online meeting links of restricted events in the structured data.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param object        $data The structured data.
+	 * @param array         $args The arguments.
+	 * @param WP_Post|mixed $post The event, venue or organizer.
+	 * @return object The structured data.
+	 */
+	public function protect_event_structured_data( $data, $args = array(), $post = null ) {
+
+		if ( ! is_object( $data ) || ! is_a( $post, 'WP_Post' ) || $this->can_read_content( $post->ID ) ) {
+			return $data;
+		}
+
+		if ( ! empty( $data->description ) ) {
+			$data->description = $this->get_restricted_excerpt( $data->description, $post, 'structured_data' );
+		}
+
+		// Hybrid events have a list with the venue and the online location.
+		if ( ! empty( $data->location ) ) {
+			foreach ( is_array( $data->location ) ? $data->location : array( $data->location ) as $location ) {
+				if ( is_object( $location ) && isset( $location->{'@type'} ) && 'VirtualLocation' === $location->{'@type'} ) {
+					$location->url = esc_url( get_permalink( $post->ID ) );
+				}
+			}
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Keeps logged in users out of the month view cache of The Events Calendar.
+	 *
+	 * The cached page is shared, so visitors would get the content of a member who opened it first.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param bool $should_cache Whether to use the cache.
+	 * @return bool Whether to use the cache.
+	 */
+	public function protect_calendar_cache( $should_cache ) {
+		return $should_cache && ! wpf_is_user_logged_in();
+	}
+
+	/**
+	 * Renames the month view cache of The Events Calendar, so copies from before the update aren't shown.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $key The cache key.
+	 * @return string The cache key.
+	 */
+	public function rename_calendar_cache( $key ) {
+		return $key . 'wpf';
+	}
+
+	/**
+	 * Protects events when someone downloads or subscribes to a calendar.
+	 *
+	 * The Events Calendar sends these before template_redirect() runs.
+	 *
+	 * @since 3.48.4
+	 */
+	public function protect_calendar_export() {
+		add_filter( 'tribe_ical_feed_item', array( $this, 'protect_calendar_export_item' ), 100, 2 );
+	}
+
+	/**
+	 * Removes the description of a restricted event from calendar exports.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array         $item  The lines of the event.
+	 * @param WP_Post|mixed $event The event.
+	 * @return array The lines of the event.
+	 */
+	public function protect_calendar_export_item( $item, $event ) {
+
+		if ( is_array( $item ) && is_a( $event, 'WP_Post' ) && ! $this->can_read_content( $event->ID ) ) {
+			unset( $item['DESCRIPTION'] );
+		}
+
+		return $item;
+	}
+
+	/**
+	 * Removes the description of a restricted event from the Google Calendar link on its page.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array         $params The URL parameters.
+	 * @param WP_Post|mixed $event  The event.
+	 * @return array The URL parameters.
+	 */
+	public function protect_google_calendar_link( $params, $event ) {
+
+		if ( is_array( $params ) && is_a( $event, 'WP_Post' ) && ! $this->can_read_content( $event->ID ) ) {
+			unset( $params['details'] );
+		}
+
+		return $params;
+	}
+
+	/**
+	 * Leaves the description out of the Outlook links on the page of a restricted event.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param bool $show Whether to include the description of the current event.
+	 * @return bool Whether to include the description.
+	 */
+	public function protect_outlook_calendar_link( $show ) {
+		return $show && $this->can_read_content( get_the_ID() );
+	}
+
+	/**
+	 * Hides the online meeting link of a restricted event, on its page and in calendar exports.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param bool        $show  Whether to show the link.
+	 * @param WP_Post|int $event The event.
+	 * @return bool Whether to show the link.
+	 */
+	public function protect_virtual_event_link( $show, $event ) {
+
+		$event_id = is_a( $event, 'WP_Post' ) ? $event->ID : absint( $event );
+
+		return $show && ( empty( $event_id ) || $this->can_read_content( $event_id ) );
+	}
+
+	/**
+	 * Protects the content of restricted posts in WPGraphQL.
+	 *
+	 * This also runs for products from WooGraphQL.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed         $value The value of the field.
+	 * @param string        $field The name of the field.
+	 * @param string        $model The name of the model.
+	 * @param WP_Post|mixed $post  The post, or for example a term or user.
+	 * @return mixed The value, or null.
+	 */
+	public function protect_graphql_field( $value, $field, $model, $post ) {
+
+		$content  = array( 'contentRendered', 'contentRaw', 'enclosure', 'description', 'descriptionRendered', 'descriptionRaw', 'downloads', 'purchaseNote' );
+		$excerpts = array( 'excerptRendered', 'excerptRaw', 'captionRendered', 'captionRaw', 'shortDescription', 'shortDescriptionRaw' );
+
+		if ( empty( $value ) || ! is_a( $post, 'WP_Post' ) || ! in_array( $field, array_merge( $content, $excerpts ), true ) || $this->can_read_graphql_post( $post ) ) {
+			return $value;
+		}
+
+		$value = in_array( $field, $excerpts, true ) ? $this->get_restricted_excerpt( $value, $post, 'graphql' ) : null;
+
+		return '' === $value ? null : $value;
+	}
+
+	/**
+	 * Hides the meta data of restricted products in WooGraphQL, which can have content from page builders.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed        $value     The value of the field.
+	 * @param object|mixed $source    The WPGraphQL model.
+	 * @param array        $args      The arguments of the field.
+	 * @param object       $context   The context of the request.
+	 * @param object       $info      Information about the query.
+	 * @param string       $type_name The name of the type.
+	 * @param string       $field     The name of the field.
+	 * @return mixed The value, or null.
+	 */
+	public function protect_graphql_product_meta( $value, $source, $args, $context, $info, $type_name, $field ) {
+
+		if ( 'metaData' !== $field || empty( $value ) || ! is_object( $source ) || empty( $source->ID ) ) {
+			return $value;
+		}
+
+		// Orders, customers and coupons have meta data too, and their IDs are not always posts.
+		$post = is_numeric( $source->ID ) ? get_post( $source->ID ) : false;
+
+		if ( ! $post || ! in_array( $post->post_type, array( 'product', 'product_variation' ), true ) || $this->can_read_graphql_post( $post ) ) {
+			return $value;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Hides comments on restricted posts in WPGraphQL.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param bool             $is_private Whether the data is private.
+	 * @param string           $model      The name of the model.
+	 * @param WP_Comment|mixed $comment    The comment, or for example a post.
+	 * @return bool Whether the data is private.
+	 */
+	public function protect_graphql_comment( $is_private, $model, $comment ) {
+		return $is_private || ( is_a( $comment, 'WP_Comment' ) && ! $this->is_comment_visible( $comment ) );
+	}
+
+	/**
+	 * Protects the content of restricted posts in the WPGraphQL Content Blocks plugin, which reads it directly.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string|null  $content The content.
+	 * @param object|mixed $node    The WPGraphQL model.
+	 * @return string|null The content.
+	 */
+	public function protect_graphql_blocks( $content, $node ) {
+
+		$post = ! empty( $content ) && is_object( $node ) && ! empty( $node->databaseId ) ? get_post( $node->databaseId ) : false; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+
+		return $post && ! $this->can_read_graphql_post( $post ) ? '' : $content;
+	}
+
+	/**
+	 * Whether the current user can read a post in WPGraphQL.
+	 *
+	 * Revisions and variations don't have the settings of the post they belong to.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param WP_Post $post The post.
+	 * @return bool Whether the user can read the content.
+	 */
+	private function can_read_graphql_post( $post ) {
+
+		if ( in_array( $post->post_type, array( 'revision', 'product_variation' ), true ) && $post->post_parent && ! $this->can_read_content( $post->post_parent ) ) {
+			return false;
+		}
+
+		return $this->can_read_content( $post->ID );
+	}
+
+	/**
+	 * Empties fields in REST API data, and keeps their type so clients can still read them.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $data   The data.
+	 * @param array $fields The names of the fields. Those that are not in the data are not added.
+	 * @return array The data.
+	 */
+	private function empty_rest_fields( $data, $fields ) {
+
+		foreach ( array_intersect( $fields, array_keys( $data ) ) as $field ) {
+
+			if ( is_array( $data[ $field ] ) ) {
+				$data[ $field ] = $this->empty_rest_fields( $data[ $field ], array_keys( $data[ $field ] ) );
+			} elseif ( is_int( $data[ $field ] ) ) {
+				$data[ $field ] = 0;
+			} elseif ( ! is_bool( $data[ $field ] ) ) {
+				$data[ $field ] = '';
+			}
 		}
 
 		return $data;
@@ -1804,6 +2504,8 @@ class WPF_Access_Control {
 	 * Cache the user_can_access check in memory so we don't have to hit the
 	 * database twice for the same post.
 	 *
+	 * The cache is only for the current user.
+	 *
 	 * @since 3.37.4
 	 *
 	 * @param bool     $can_access Indicates if user can access.
@@ -1812,6 +2514,10 @@ class WPF_Access_Control {
 	 * @return bool Whether or not the user can access.
 	 */
 	public function cache_can_access( $can_access, $user_id, $post_id = false ) {
+
+		if ( (int) wpf_get_current_user_id() !== (int) $user_id ) {
+			return $can_access;
+		}
 
 		if ( false !== $post_id && ! isset( $this->can_access_posts[ $post_id ] ) ) { // Don't set it twice for the same post ID.
 			$this->can_access_posts[ $post_id ] = $can_access;
@@ -2140,16 +2846,53 @@ class WPF_Access_Control {
 
 		$refresh = sanitize_text_field( wp_unslash( $_GET['wpf-refresh'] ) );
 
-		if ( 'all' === $refresh || 'tags' === $refresh ) {
+		if ( ( 'all' === $refresh || 'tags' === $refresh ) && $this->can_refresh( 'tags' ) ) {
 			wp_fusion()->user->get_tags( wpf_get_current_user_id(), true );
 		}
 
-		if ( 'all' === $refresh || 'meta' === $refresh ) {
+		if ( ( 'all' === $refresh || 'meta' === $refresh ) && $this->can_refresh( 'meta' ) ) {
 			wp_fusion()->user->pull_user_meta();
 		}
 
 		// Redirect so the query string doesn't stick around.
-		wp_safe_redirect( remove_query_arg( 'wpf-refresh', add_query_arg() ) );
+		if ( wp_safe_redirect( remove_query_arg( 'wpf-refresh' ) ) ) {
+			exit;
+		}
+	}
+
+	/**
+	 * Limits how often a user can call the CRM with a refresh link.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $type What's being refreshed, "tags" or "meta".
+	 * @return bool Whether or not to refresh.
+	 */
+	private function can_refresh( $type ) {
+
+		/**
+		 * Filters how long a user has to wait before the same data is refreshed again.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param int    $seconds The number of seconds. 0 for no limit.
+		 * @param string $type    What's being refreshed, "tags" or "meta".
+		 */
+		$seconds = (int) apply_filters( 'wpf_refresh_interval', 10, $type );
+
+		if ( $seconds < 1 ) {
+			return true;
+		}
+
+		$transient = 'wpf_refresh_' . $type . '_' . wpf_get_current_user_id();
+
+		if ( get_transient( $transient ) ) {
+			return false;
+		}
+
+		set_transient( $transient, true, $seconds );
+
+		return true;
 	}
 
 	/**

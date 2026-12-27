@@ -124,6 +124,10 @@ class WPF_Admin_Notices {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
 
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( __( 'You do not have permission to perform this action.', 'wp-fusion-lite' ), 403 );
+		}
+
 		if ( isset( $_POST['id'] ) ) {
 
 			$id = sanitize_text_field( wp_unslash( $_POST['id'] ) );

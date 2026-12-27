@@ -389,6 +389,9 @@ class WPF_Vtiger {
 			$this->get_params();
 		}
 
+		// Vtiger escapes single quotes by doubling them, then passes the value to MySQL.
+		$email_address = str_replace( array( '\\', "'" ), array( '\\\\', "''" ), $email_address );
+
 		$args = array(
 			'operation'   => 'query',
 			'sessionName' => $this->session,

@@ -208,7 +208,7 @@ class WPF_Log_Table_List extends WP_List_Table {
 
 				$context = maybe_unserialize( $log['context'] );
 
-				if ( isset( $context['request_uri'] ) && isset( $context['request_args'] ) ) {
+				if ( isset( $context['request_uri'] ) && isset( $context['request_args'] ) && wp_fusion()->logger->get_retry_request( $context ) ) {
 
 					$link    = admin_url( "tools.php?page=wpf-settings-logs&wpf-retry-api-call={$log['log_id']}&_wpnonce=" . wp_create_nonce( 'wpf_retry_log' ) );
 					$return .= ' <a href="' . esc_url( $link ) . '" class="wpf-logs-retry-link dashicons dashicons-update wpf-tip wpf-tip-right" data-tip="' . esc_attr__( 'Retry API call', 'wp-fusion-lite' ) . '"></a>';
@@ -266,7 +266,30 @@ class WPF_Log_Table_List extends WP_List_Table {
 	 */
 	public function column_message( $log ) {
 
-		$output = $log['message'];
+		$allowed_tags = array(
+			'ul'     => array(),
+			'li'     => array(),
+			'hr'     => array(),
+			'code'   => array(),
+			'pre'    => array(),
+			'strong' => array(),
+			'span'   => array(
+				'class'    => true,
+				'data-tip' => true,
+			),
+			'strike' => array(),
+			'br'     => array(),
+			'a'      => array(
+				'href'   => true,
+				'target' => true,
+			),
+		);
+
+		// Tooltips are only added below, for context values. Messages never carry them.
+		$message_tags = $allowed_tags;
+		unset( $message_tags['span']['data-tip'] );
+
+		$output = wp_kses( $log['message'], $message_tags );
 
 		// Add links to edit contact in CRM, if supported.
 
@@ -287,7 +310,7 @@ class WPF_Log_Table_List extends WP_List_Table {
 				$url = wp_fusion()->crm->get_contact_edit_url( $contact_id );
 
 				if ( false !== $url ) {
-					$output = preg_replace( '/' . $type . '\ #[\w-]*/', $type . ' <a href="' . $url . '" target="_blank">#' . $contact_id . '<span class="dashicons dashicons-external"></span></a>', $output );
+					$output = preg_replace( '/' . $type . '\ #[\w-]*/', $type . ' <a href="' . esc_url( $url ) . '" target="_blank">#' . $contact_id . '<span class="dashicons dashicons-external"></span></a>', $output );
 				}
 			}
 		}
@@ -308,50 +331,66 @@ class WPF_Log_Table_List extends WP_List_Table {
 
 				foreach ( $context['meta_array'] as $key => $value ) {
 
-					$output .= '<li><strong>' . $key . '</strong>: ';
+					$output .= '<li><strong>' . esc_html( $key ) . '</strong>: ';
 
 					if ( is_array( $value ) && isset( $value['pseudo'] ) ) {
 
 						// Value is a pseudo field and won't be saved.
 						$text = __( 'This field is a pseudo field or read-only field, and will not be saved to the database.', 'wp-fusion-lite' );
 
+						$value['original'] = isset( $value['original'] ) ? $value['original'] : '';
+
 						// print_r arrays / original value.
 						if ( is_array( $value['original'] ) || is_object( $value['original'] ) ) {
-							// phpcs:ignore
-							$value['original'] = '<pre>' . wpf_print_r( $value['original'], true ) . '</pre>';
+							$value['original'] = '<pre>' . esc_html( wpf_print_r( $value['original'], true ) ) . '</pre>';
+						} else {
+							$value['original'] = esc_html( $value['original'] );
 						}
 
 						$output .= '<strike>' . $value['original'] . '</strike> ';
-						$output .= '<span class="dashicons dashicons-editor-help wpf-tip wpf-tip-right" data-tip="' . $text . '"></span>';
+						$output .= '<span class="dashicons dashicons-editor-help wpf-tip wpf-tip-right" data-tip="' . wpf_tooltip_attr( $text ) . '"></span>';
 
 					} elseif ( is_array( $value ) && array_key_exists( 'original', $value ) ) {
+
+						// The array can come from a submitted form, so don't rely on its contents.
+						$value = array_merge(
+							array(
+								'new'  => '',
+								'type' => '',
+							),
+							$value
+						);
 
 						$text = sprintf(
 							/* translators: %1$s crm name %2$s field format */
 							__( 'This value was modified by the wpf_format_field_value filter before being sent to %1$s, using field format %2$s.', 'wp-fusion-lite' ),
-							wp_fusion()->crm->name,
-							$value['type']
+							esc_html( wp_fusion()->crm->name ),
+							is_scalar( $value['type'] ) ? esc_html( $value['type'] ) : ''
 						);
 
 						// print_r arrays / original value.
 						if ( is_array( $value['original'] ) || is_object( $value['original'] ) ) {
-							$value['original'] = '<pre>' . wpf_print_r( $value['original'], true ) . '</pre>';
+							$value['original'] = '<pre>' . esc_html( wpf_print_r( $value['original'], true ) ) . '</pre>';
 						} elseif ( empty( $value['original'] ) ) {
 							$value['original'] = '<code>0</code>';
+						} else {
+							$value['original'] = esc_html( $value['original'] );
 						}
 
 						// print_r arrays / new value.
 						if ( is_array( $value['new'] ) || is_object( $value['new'] ) ) {
-							$value['new'] = '<pre>' . wpf_print_r( $value['new'], true ) . '</pre>';
+							$value['new'] = '<pre>' . esc_html( wpf_print_r( $value['new'], true ) ) . '</pre>';
+						} else {
+							$value['new'] = esc_html( $value['new'] );
 						}
 
 						$output .= $value['original'] . ' &rarr; <code>' . $value['new'] . '</code>';
-						$output .= '<span class="dashicons dashicons-editor-help wpf-tip wpf-tip-right" data-tip="' . $text . '"></span>';
+						$output .= '<span class="dashicons dashicons-editor-help wpf-tip wpf-tip-right" data-tip="' . wpf_tooltip_attr( $text ) . '"></span>';
 
 					} elseif ( is_array( $value ) || is_object( $value ) ) {
-						$output .= '<pre>' . wpf_print_r( $value, true ) . '</pre>';
+						$output .= '<pre>' . esc_html( wpf_print_r( $value, true ) ) . '</pre>';
 					} else {
-						$output .= $value;
+						$output .= esc_html( $value );
 					}
 
 					$output .= '</li>';
@@ -366,7 +405,7 @@ class WPF_Log_Table_List extends WP_List_Table {
 				$output .= '<br /><ul class="log-table-tag-list">';
 
 				foreach ( $context['tag_array'] as $tag_id ) {
-					$output .= '<li>' . wp_fusion()->user->get_tag_label( $tag_id ) . '</li>';
+					$output .= '<li>' . esc_html( wp_fusion()->user->get_tag_label( $tag_id ) ) . '</li>';
 				}
 
 				$output .= '</ul>';
@@ -375,31 +414,12 @@ class WPF_Log_Table_List extends WP_List_Table {
 
 			if ( ! empty( $context['args'] ) ) {
 
-				$output .= '<pre>' . wpf_print_r( $context['args'], true ) . '</pre>';
+				$output .= '<pre>' . esc_html( wpf_print_r( $context['args'], true ) ) . '</pre>';
 
 			}
 		}
 
 		$output = apply_filters( 'wpf_log_display_message', $output, $log );
-
-		$allowed_tags = array(
-			'ul'     => array(),
-			'li'     => array(),
-			'hr'     => array(),
-			'code'   => array(),
-			'pre'    => array(),
-			'strong' => array(),
-			'span'   => array(
-				'class'    => true,
-				'data-tip' => true,
-			),
-			'strike' => array(),
-			'br'     => array(),
-			'a'      => array(
-				'href'   => true,
-				'target' => true,
-			),
-		);
 
 		return wp_kses( $output, $allowed_tags );
 	}

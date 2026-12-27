@@ -229,6 +229,7 @@ class WPF_ActiveCampaign_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$api_url = isset( $_POST['ac_url'] ) ? esc_url_raw( wp_unslash( $_POST['ac_url'] ) ) : false;
 		$api_key = isset( $_POST['ac_key'] ) ? sanitize_text_field( wp_unslash( $_POST['ac_key'] ) ) : false;

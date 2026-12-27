@@ -702,6 +702,9 @@ class WPF_CRM_Base {
 
 				$crm = new $classname();
 
+				// 1 so it runs before the module's own handler. Covers modules added via wpf_crms.
+				add_action( 'wp_ajax_wpf_test_connection_' . $slug, array( __CLASS__, 'verify_connection_request' ), 1 );
+
 				if ( wpf_get_option( 'crm' ) === $slug ) {
 					$this->crm = $crm; // make it globally available.
 				}
@@ -714,6 +717,258 @@ class WPF_CRM_Base {
 
 			}
 		}
+	}
+
+	/**
+	 * Refuses an AJAX request unless the user can manage the CRM connection.
+	 *
+	 * The settings nonce is also printed on screens that other roles can open,
+	 * like the Users list, so checking the nonce is not enough.
+	 *
+	 * @since 3.48.4
+	 */
+	public static function require_manage_options() {
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( __( 'You do not have permission to perform this action.', 'wp-fusion-lite' ), 403 );
+		}
+	}
+
+	/**
+	 * Checks the nonce and the user before a module tests its connection.
+	 *
+	 * @since 3.48.4
+	 */
+	public static function verify_connection_request() {
+
+		check_ajax_referer( 'wpf_settings_nonce' );
+		self::require_manage_options();
+	}
+
+	/**
+	 * Checks who came back from a CRM's OAuth screen, before the code is used.
+	 *
+	 * Modules listen on admin_init, which also runs for logged out visitors on
+	 * admin-post.php and admin-ajax.php, and for members on their profile. Without
+	 * this check anybody could connect the site to their own CRM account.
+	 *
+	 * The connect links carry a nonce as the state. The state is not always there
+	 * on the way back: wpfusion.com does not return it yet, and marketplace installs
+	 * and custom apps start without one. In that case the administrator is asked to
+	 * confirm, so a crafted link can't connect the site either.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $slug   The CRM slug.
+	 * @param string $name   The CRM name.
+	 * @param string $server Optional. The URL to connect to, if it came from the request.
+	 * @param array  $hosts  Optional. Hosts that $server can be on, see is_allowed_url().
+	 * @return bool True if the connection can be completed. Exits if it needs confirmation.
+	 */
+	public static function verify_oauth_return( $slug, $name, $server = '', $hosts = array() ) {
+
+		global $pagenow;
+
+		// The page may get lost on the way back, but it can't be another plugin's.
+		$is_settings = 'options-general.php' === $pagenow && ( ! isset( $_GET['page'] ) || 'wpf-settings' === $_GET['page'] );
+
+		if ( ! $is_settings || ! current_user_can( 'manage_options' ) ) {
+			return false;
+		}
+
+		// The code, the app's secret and later the tokens are sent there.
+		if ( ! empty( $server ) && ! self::is_allowed_url( $server, $hosts, $slug ) ) {
+			// translators: %1$s is a URL, %2$s is the name of the CRM.
+			return self::oauth_return_failed( $name, new WP_Error( 'error', sprintf( __( '%1$s is not a %2$s server.', 'wp-fusion-lite' ), esc_html( $server ), $name ) ) );
+		}
+
+		// CRMs that we connect to directly return the standard state parameter.
+		$key = isset( $_GET['wpf_state'] ) ? 'wpf_state' : 'state';
+
+		if ( isset( $_GET[ $key ] ) && is_string( $_GET[ $key ] ) && wp_verify_nonce( sanitize_key( $_GET[ $key ] ), 'wpf_oauth_' . $slug ) ) {
+			return true;
+		}
+
+		if ( isset( $_POST['wpf_oauth_confirm'] ) && is_string( $_POST['wpf_oauth_confirm'] ) && wp_verify_nonce( sanitize_key( $_POST['wpf_oauth_confirm'] ), 'wpf_oauth_confirm_' . $slug ) ) {
+			return true;
+		}
+
+		self::confirm_oauth_return( $slug, $name, $server );
+
+		return false; // Only if something keeps wp_die() from exiting.
+	}
+
+	/**
+	 * Asks the administrator whether to finish connecting, and stops.
+	 *
+	 * The form posts back to the same URL, so the module can carry on from there.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $slug   The CRM slug.
+	 * @param string $name   The CRM name.
+	 * @param string $server The URL to connect to, or an empty string.
+	 */
+	private static function confirm_oauth_return( $slug, $name, $server ) {
+
+		// translators: %s is the name of the CRM.
+		$title = sprintf( __( 'Finish connecting to %s?', 'wp-fusion-lite' ), $name );
+
+		$message  = '<h1>' . esc_html( $title ) . '</h1>';
+		$message .= '<p>' . esc_html__( 'This connects WP Fusion to the account that was just authorized, and replaces any existing CRM connection on this site.', 'wp-fusion-lite' ) . '</p>';
+
+		if ( ! empty( $server ) ) {
+			$host = wp_parse_url( $server, PHP_URL_HOST );
+
+			// translators: %s is the host name of the server.
+			$message .= '<p>' . sprintf( esc_html__( 'Server: %s', 'wp-fusion-lite' ), '<code>' . esc_html( $host ? $host : $server ) . '</code>' ) . '</p>';
+		}
+
+		$message .= '<p>' . esc_html__( 'Only continue if you started this connection yourself.', 'wp-fusion-lite' ) . '</p>';
+		$message .= '<form method="post">' . wp_nonce_field( 'wpf_oauth_confirm_' . $slug, 'wpf_oauth_confirm', false, false );
+		$message .= '<p><button type="submit" class="button button-large">' . esc_html__( 'Finish connecting', 'wp-fusion-lite' ) . '</button> &nbsp; ';
+		$message .= '<a href="' . esc_url( admin_url( 'options-general.php?page=wpf-settings#setup' ) ) . '">' . esc_html__( 'Cancel', 'wp-fusion-lite' ) . '</a></p></form>';
+
+		// Some modules run before WordPress sends this, and the button must not be framed.
+		send_frame_options_header();
+
+		wp_die( $message, esc_html( $title ), array( 'response' => 200 ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped above.
+	}
+
+	/**
+	 * Checks that a URL is on one of the CRM's own servers.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $url   The URL.
+	 * @param array  $hosts Host names. One that starts with a dot allows any subdomain.
+	 * @param string $slug  The CRM slug.
+	 * @return bool
+	 */
+	public static function is_allowed_url( $url, $hosts, $slug ) {
+
+		/**
+		 * Filters the servers a CRM can be on, for example to add a new data center.
+		 * Dynamics 365 needs this before the theme is loaded.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param array  $hosts Host names. One that starts with a dot allows any subdomain.
+		 * @param string $slug  The CRM slug.
+		 */
+		$hosts = apply_filters( 'wpf_crm_allowed_hosts', $hosts, $slug );
+
+		// Only a plain host name before the first slash, so that everything that parses the URL agrees on the host.
+		if ( ! preg_match( '#^https://([a-z0-9_][a-z0-9_.-]*)(/|$)#iD', $url, $matches ) ) {
+			return false;
+		}
+
+		$host = strtolower( $matches[1] );
+
+		foreach ( $hosts as $allowed ) {
+			if ( $host === $allowed || ( 0 === strpos( $allowed, '.' ) && substr( $host, -strlen( $allowed ) ) === $allowed ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Checks a saved address before it is used.
+	 *
+	 * Any address could be saved before is_allowed_url() was added. The notice is
+	 * keyed by the slug, so it shows once however often this runs.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $url   The URL.
+	 * @param array  $hosts Hosts that it can be on, see is_allowed_url().
+	 * @param string $slug  The CRM slug.
+	 * @param string $name  The CRM name.
+	 * @return string The URL, or an empty string if it is not one of the CRM's servers.
+	 */
+	public static function check_saved_url( $url, $hosts, $slug, $name ) {
+
+		if ( empty( $url ) || self::is_allowed_url( $url, $hosts, $slug ) ) {
+			return $url;
+		}
+
+		if ( wp_fusion()->admin_notices && wpf_get_option( 'crm' ) === $slug ) {
+			// translators: %1$s is a URL, %2$s is the name of the CRM.
+			wp_fusion()->admin_notices->settings_notices[ $slug ] = sprintf( __( 'WP Fusion does not send data to %1$s because it is not a %2$s server. Someone else may have changed your connection. Please connect to %2$s again.', 'wp-fusion-lite' ), '<code>' . esc_html( $url ) . '</code>', $name );
+		}
+
+		return '';
+	}
+
+	/**
+	 * Checks an answer from a CRM's token endpoint, before anything is saved.
+	 *
+	 * A rejected code is not a WP_Error. It can even come with status 200, or as a
+	 * web page. Saving it would replace a working connection with empty tokens.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array|WP_Error $response The HTTP response.
+	 * @param array          $required Optional. Other properties that can't be empty.
+	 * @return object|WP_Error The decoded answer. Without a refresh token, refresh_token is an empty string.
+	 */
+	public static function parse_oauth_token_response( $response, $required = array() ) {
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$status = (int) wp_remote_retrieve_response_code( $response );
+		$body   = json_decode( wp_remote_retrieve_body( $response ) );
+		$valid  = is_object( $body ) && $status >= 200 && $status < 300;
+
+		foreach ( array_merge( array( 'access_token' ), $required ) as $key ) {
+			$valid = $valid && ! empty( $body->$key ) && is_string( $body->$key );
+		}
+
+		if ( $valid ) {
+			$body->refresh_token = isset( $body->refresh_token ) && is_string( $body->refresh_token ) ? $body->refresh_token : '';
+
+			return $body;
+		}
+
+		// Only pass on the error. The rest of the answer could have a token in it.
+		if ( ! empty( $body->error ) && is_object( $body->error ) ) {
+			$body = $body->error;
+		} elseif ( ! empty( $body->errors ) && is_array( $body->errors ) ) {
+			$body = reset( $body->errors );
+		}
+
+		foreach ( array( 'error_description', 'message', 'error' ) as $key ) {
+			if ( ! empty( $body->$key ) && is_string( $body->$key ) ) {
+				return new WP_Error( 'error', sanitize_text_field( $body->$key ) );
+			}
+		}
+
+		// translators: %d is the HTTP status code.
+		return new WP_Error( 'error', sprintf( __( 'There was no access token in the response (HTTP status %d).', 'wp-fusion-lite' ), $status ) );
+	}
+
+	/**
+	 * Tells the administrator that connecting failed. Nothing should be saved after this.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string   $name  The CRM name.
+	 * @param WP_Error $error What went wrong.
+	 * @return false
+	 */
+	public static function oauth_return_failed( $name, $error ) {
+
+		// translators: %1$s is the name of the CRM, %2$s is an error message.
+		$message = sprintf( __( 'Could not connect to %1$s. Your settings were not changed, please authorize again. Error: %2$s', 'wp-fusion-lite' ), $name, $error->get_error_message() ? $error->get_error_message() : __( 'Unknown error', 'wp-fusion-lite' ) );
+
+		wp_fusion()->admin_notices->add_notice( $message );
+		wpf_log( 'error', wpf_get_current_user_id(), $message );
+
+		return false;
 	}
 
 	/**
@@ -866,19 +1121,23 @@ class WPF_CRM_Base {
 	 * For lack of a better solution, we'll check here to see if the settings
 	 * are being reset, and if so load all CRMs so the next one can be selected.
 	 *
+	 * This runs on every request, including logged out ones, so it only accepts
+	 * the settings form submitted by an administrator.
+	 *
 	 * @access private
 	 *
 	 * @since  3.35.3
+	 * @since  3.48.4 Requires the settings form nonce and the manage_options capability.
 	 *
 	 * @return bool  Doing Reset
 	 */
 	private function doing_reset() {
 
-		if ( ! empty( $_POST ) && isset( $_POST['wpf_options'] ) && ! empty( $_POST['wpf_options']['reset'] ) ) {
-			return true;
+		if ( empty( $_POST['wpf_options']['reset'] ) || empty( $_POST['wpf_nonce'] ) || ! is_string( $_POST['wpf_nonce'] ) ) {
+			return false;
 		}
 
-		return false;
+		return current_user_can( 'manage_options' ) && wp_verify_nonce( sanitize_key( $_POST['wpf_nonce'] ), 'wpf' );
 	}
 
 
@@ -959,6 +1218,9 @@ class WPF_CRM_Base {
 	 * @return mixed
 	 */
 	public function ajax_sync() {
+
+		check_ajax_referer( 'wpf_settings_nonce' );
+		self::require_manage_options();
 
 		$result = wp_fusion()->crm->sync();
 

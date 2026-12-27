@@ -152,6 +152,7 @@ class WPF_Groundhogg_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$connection = $this->crm->connect( true );
 

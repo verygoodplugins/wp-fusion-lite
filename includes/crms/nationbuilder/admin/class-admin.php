@@ -48,10 +48,11 @@ class WPF_NationBuilder_Admin {
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
 
 		$args = array(
-			'redirect' => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings' ),
-			'action'   => "wpf_get_{$this->slug}_token",
-			'slug'     => wpf_get_option( 'nationbuilder_slug', 'unknown' ),
-			'version'  => 'v2',
+			'redirect'  => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings' ),
+			'action'    => "wpf_get_{$this->slug}_token",
+			'slug'      => wpf_get_option( 'nationbuilder_slug', 'unknown' ),
+			'version'   => 'v2',
+			'wpf_state' => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, 'https://wpfusion.com/oauth/' ) );
@@ -78,8 +79,13 @@ class WPF_NationBuilder_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['slug'] ) && isset( $_GET['state'] ) && 'wpfnationbuilder' === $_GET['state'] ) {
 
+			$slug = sanitize_text_field( wp_unslash( $_GET['slug'] ) );
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name, 'https://' . $slug . '.nationbuilder.com', array( '.nationbuilder.com' ) ) ) {
+				return;
+			}
+
 			$code    = sanitize_text_field( wp_unslash( $_GET['code'] ) );
-			$slug    = sanitize_text_field( wp_unslash( $_GET['slug'] ) );
 			$version = isset( $_GET['version'] ) ? sanitize_text_field( wp_unslash( $_GET['version'] ) ) : '';
 			$is_v2   = ( 'v2' === $version );
 
@@ -127,12 +133,10 @@ class WPF_NationBuilder_Admin {
 			return false;
 		}
 
-		$response = json_decode( $body_raw );
+		$response = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-		if ( empty( $response->access_token ) ) {
-			wp_fusion()->admin_notices->add_notice( 'NationBuilder token exchange returned an unexpected response: ' . wp_json_encode( $response ) );
-			wpf_log( 'error', 0, 'NationBuilder token exchange returned an unexpected response: ' . wp_json_encode( $response ) );
-			return false;
+		if ( is_wp_error( $response ) ) {
+			return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 		}
 
 			wp_fusion()->settings->set( 'nationbuilder_slug', $slug );
@@ -260,9 +264,14 @@ class WPF_NationBuilder_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_token = sanitize_text_field( $_POST['nationbuilder_token'] );
 		$slug         = sanitize_text_field( $_POST['nationbuilder_slug'] );
+
+		if ( ! empty( $slug ) && ! WPF_CRM_Base::is_allowed_url( 'https://' . $slug . '.nationbuilder.com', array( '.nationbuilder.com' ), $this->slug ) ) {
+			wp_send_json_error( __( 'The nation slug can only have letters, numbers and hyphens.', 'wp-fusion-lite' ) );
+		}
 
 		$connection = $this->crm->connect( $access_token, $slug, true );
 

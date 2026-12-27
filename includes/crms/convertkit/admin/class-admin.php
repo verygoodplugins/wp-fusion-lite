@@ -338,6 +338,7 @@ class WPF_ConvertKit_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$api_secret = isset( $_POST['ck_secret'] ) ? sanitize_text_field( wp_unslash( $_POST['ck_secret'] ) ) : false;
 

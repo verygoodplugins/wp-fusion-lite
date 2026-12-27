@@ -108,6 +108,10 @@ class WPF_Klaviyo_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && 'klaviyo' === $_GET['crm'] ) {
 
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
+
 			$code          = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 			$code_verifier = get_option( 'wpf_klaviyo_code_verifier' );
 
@@ -205,6 +209,7 @@ class WPF_Klaviyo_Admin {
 			'action'                => "wpf_get_{$this->slug}_token",
 			'code_challenge'        => $code_challenge,
 			'code_challenge_method' => 'S256',
+			'wpf_state'             => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, 'https://wpfusion.com/oauth/' ) );
@@ -256,6 +261,7 @@ class WPF_Klaviyo_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		if ( isset( $_POST['klaviyo_token'] ) ) {
 			$access_token = sanitize_text_field( wp_unslash( $_POST['klaviyo_token'] ) );

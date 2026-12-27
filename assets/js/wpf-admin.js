@@ -4,6 +4,69 @@
 
 // Tags select
 
+// Tag labels are text, except the <small>(read only)</small> style badges the server appends.
+function wpfFormatTagLabel( state ) {
+	const label = document.createElement( 'span' );
+
+	String( state.text )
+		.split( /(<small>.*?<\/small>)/ )
+		.forEach( ( part ) => {
+			const badge = part.match( /^<small>(.*)<\/small>$/ );
+
+			if ( badge ) {
+				const small = document.createElement( 'small' );
+				small.textContent = badge[ 1 ];
+				label.append( small );
+			} else if ( part ) {
+				label.append( part );
+			}
+		} );
+
+	return label;
+}
+
+// TipTip shows data-tip as HTML, and WooCommerce ships its own copy of it. Reduce tooltips
+// to text and basic formatting before either copy reads them.
+function wpfCleanTooltip( html ) {
+	const allowed = [ 'A', 'B', 'BR', 'CODE', 'EM', 'I', 'LI', 'OL', 'P', 'SMALL', 'STRONG', 'U', 'UL' ];
+
+	function copy( from, to ) {
+		from.childNodes.forEach( ( node ) => {
+			if ( node.nodeType === Node.TEXT_NODE ) {
+				to.append( node.data );
+			} else if ( allowed.includes( node.nodeName ) ) {
+				const element = document.createElement( node.nodeName );
+
+				if ( 'A' === node.nodeName && /^https?:$/.test( node.protocol ) ) {
+					element.setAttribute( 'href', node.href );
+
+					if ( '_blank' === node.target ) {
+						element.setAttribute( 'target', '_blank' );
+					}
+				}
+
+				copy( node, element );
+				to.append( element );
+			} else if ( ! [ 'SCRIPT', 'STYLE' ].includes( node.nodeName ) ) {
+				copy( node, to );
+			}
+		} );
+
+		return to;
+	}
+
+	// DOMParser documents don't run scripts or load images.
+	const parsed = new DOMParser().parseFromString( html, 'text/html' );
+
+	return copy( parsed.body, document.createElement( 'div' ) ).innerHTML;
+}
+
+function wpfCleanTooltips( selector ) {
+	return jQuery( selector ).attr( 'data-tip', function ( index, tip ) {
+		return tip ? wpfCleanTooltip( tip ) : undefined;
+	} );
+}
+
 function initializeTagsSelect( target ) {
 	if ( '#' === target ) {
 		return; // Fixes the widgets editor
@@ -72,9 +135,8 @@ function initializeTagsSelect( target ) {
 							return 1 != a.maximum && ( b += 's' ), b;
 						},
 					},
-					escapeMarkup ( markup ) {
-						return markup;
-					},
+					templateResult: wpfFormatTagLabel,
+					templateSelection: wpfFormatTagLabel,
 				};
 
 				if (
@@ -210,19 +272,18 @@ function initializeTagsSelect( target ) {
 								jQuery( '.wpf-loading-overlay' ).hide();
 
 								if ( response.success === true ) {
+									const option = document.createElement( 'option' );
+									option.value = response.data.tag_id;
+									option.textContent = response.data.tag_name;
+									option.selected = true;
+
 									select
 										.find(
 											'option[value="' +
 												e.params.data.id +
 												'"]'
 										)
-										.replaceWith(
-											'<option selected value="' +
-												response.data.tag_id +
-												'">' +
-												response.data.tag_name +
-												'</option>'
-										);
+										.replaceWith( option );
 								} else {
 									alert(
 										'Error adding tag: ' +
@@ -378,14 +439,12 @@ jQuery( document ).ready( function ( $ ) {
 			return state.text;
 		}
 		const match = state.text.match( /(.*?)(\s+\(.*\))?$/ );
-		if ( ! match ) {
-			return state.text;
+		if ( match && match[ 2 ] ) {
+			return $( '<span></span>' )
+				.text( match[ 1 ] )
+				.append( $( '<small></small>' ).text( match[ 2 ] ) );
 		}
-		if ( match[ 2 ] ) {
-			return match[ 1 ] + '<small>' + match[ 2 ] + '</small>';
-		} 
-			return state.text;
-		
+		return wpfFormatTagLabel( state );
 	}
 
 	// Standard select
@@ -396,9 +455,6 @@ jQuery( document ).ready( function ( $ ) {
 			allowClear: true,
 			templateResult: formatSmall, // used when displaying option in the dropdown
 			templateSelection: formatSmall, // used when item is selected
-			escapeMarkup (markup) {
-				return markup;
-			},
 		} );
 	}
 
@@ -483,7 +539,7 @@ jQuery( document ).ready( function ( $ ) {
 	// Tooltips
 
 	if ( typeof $.fn.tipTip !== 'undefined' ) {
-		$( '.wpf-tip.wpf-tip-right' ).tipTip( {
+		wpfCleanTooltips( '.wpf-tip.wpf-tip-right' ).tipTip( {
 			attribute: 'data-tip',
 			fadeIn: 50,
 			fadeOut: 50,
@@ -491,7 +547,7 @@ jQuery( document ).ready( function ( $ ) {
 			defaultPosition: 'right',
 		} );
 
-		$( '.wpf-tip.wpf-tip-bottom' ).tipTip( {
+		wpfCleanTooltips( '.wpf-tip.wpf-tip-bottom' ).tipTip( {
 			attribute: 'data-tip',
 			fadeIn: 50,
 			fadeOut: 50,
@@ -605,9 +661,8 @@ jQuery( document ).ready( function ( $ ) {
 
 						return {id: term, text: term + ' (new)'};
 					},
-					escapeMarkup (markup) {
-						return markup;
-					},
+					templateResult: wpfFormatTagLabel,
+					templateSelection: wpfFormatTagLabel,
 				} );
 
 				// Add placeholder text when field is opened
@@ -668,9 +723,8 @@ jQuery( document ).ready( function ( $ ) {
 							return $resync;
 						}
 					},
-					escapeMarkup (markup) {
-						return markup;
-					},
+					templateResult: wpfFormatTagLabel,
+					templateSelection: wpfFormatTagLabel,
 				} );
 			}
 		}
@@ -737,7 +791,9 @@ jQuery( document ).ready( function ( $ ) {
 				return;
 			}
 
-		const content = '<div class="notice notice-warning wpf-tags-notice"><p>' + wpf_admin.strings.linkedTagChanged.replaceAll( 'TAGNAME', selected ) + '</p></div>';
+		// The message has its own markup, but the tag name is text.
+		const tagName = $( '<div>' ).text( selected ).html();
+		const content = '<div class="notice notice-warning wpf-tags-notice"><p>' + wpf_admin.strings.linkedTagChanged.replaceAll( 'TAGNAME', () => tagName ) + '</p></div>';
 
 			$( this ).next( 'span.select4' ).after( content );
 		}
@@ -836,7 +892,7 @@ jQuery( document ).ready( function ( $ ) {
 					.addClass( 'wpf-tip wpf-tip-bottom' )
 					.attr( 'data-tip', event_key_notice );
 
-				$( '.wpf-tip.wpf-tip-bottom' ).tipTip( {
+				wpfCleanTooltips( '.wpf-tip.wpf-tip-bottom' ).tipTip( {
 					attribute: 'data-tip',
 					delay: 0,
 					activation: 'focus',
@@ -949,7 +1005,7 @@ jQuery( document ).ready( function ( $ ) {
 					$( '#wpf-tags-row' ).remove();
 				} else {
 					// Set contact ID
-					$( 'td#contact-id' ).html( response.contact_id );
+					$( 'td#contact-id' ).text( response.contact_id );
 
 					// If no tags
 					if ( response.user_tags == false ) {
@@ -1244,6 +1300,7 @@ jQuery( document ).ready( function ( $ ) {
 				action: 'wpf_coursepress_save',
 				data: meta_items,
 				id: $( '#wpf-coursepress-postid' ).val(),
+				nonce: $( '#wpf_meta_box_coursepress_nonce' ).val(),
 			};
 
 			jQuery.post( ajaxurl, data );

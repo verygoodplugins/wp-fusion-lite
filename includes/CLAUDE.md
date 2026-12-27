@@ -215,6 +215,11 @@ Allows users to be "logged in" via a URL parameter without actual WordPress auth
 - Creates a temporary session that mimics a logged-in user.
 - `wpf_get_current_user_id()` and `wpf_is_user_logged_in()` return values as if the user is logged in.
 - Tags and access control work normally during auto-login.
+- `?cid=` links only work with **Allow URL Login** on. **Form Auto Login** only starts sessions from form submissions.
+- The `wpf_contact` cookie is signed. Unsigned, altered, or other-CRM cookies are ignored and cleared.
+- The temporary user has usermeta but no `wp_users` row. `get_userdata()` finds it in the core users cache, only during the session's own requests.
+- Make it the current user with `wp_fusion()->auto_login->set_current_user()`, never by setting `$current_user`.
+- Check `is_temp_user_id( $id )` before deleting, and `is_session_user( $id )` before writing to the session user.
 - Filter: `wpf_auto_login_contact_id` — modify the contact ID before login.
 - Action: `wpf_started_auto_login` — fires when auto-login session starts.
 

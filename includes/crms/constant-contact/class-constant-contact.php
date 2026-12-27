@@ -217,19 +217,15 @@ class WPF_Constant_Contact {
 
 		$response = wp_safe_remote_post( 'https://authz.constantcontact.com/oauth2/default/v1/token', $params );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
-		}
+		$body_json = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
-
-		if ( empty( $body_json ) || ! isset( $body_json->access_token ) ) {
-			return new WP_Error( 'error', 'Unknown error refreshing access token: ' . wp_remote_retrieve_body( $response ) );
+		if ( is_wp_error( $body_json ) ) {
+			return $body_json;
 		}
 
 		$this->get_params( $body_json->access_token );
 
-		wp_fusion()->settings->set( "{$this->slug}_refresh_token", $body_json->refresh_token );
+		wp_fusion()->settings->set( "{$this->slug}_refresh_token", $body_json->refresh_token ? $body_json->refresh_token : $refresh_token );
 		wp_fusion()->settings->set( "{$this->slug}_token", $body_json->access_token );
 
 		return $body_json->access_token;

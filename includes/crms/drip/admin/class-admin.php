@@ -219,6 +219,7 @@ class WPF_Drip_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$api_token  = isset( $_POST['drip_token'] ) ? sanitize_text_field( wp_unslash( $_POST['drip_token'] ) ) : false;
 		$account_id = isset( $_POST['drip_account'] ) ? absint( wp_unslash( $_POST['drip_account'] ) ) : false;

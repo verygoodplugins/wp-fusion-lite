@@ -54,6 +54,10 @@ class WPF_Loopify_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && 'loopify' == $_GET['crm'] ) {
 
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
+
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
 			$body = array(
@@ -75,12 +79,11 @@ class WPF_Loopify_Admin {
 			);
 
 			$response = wp_safe_remote_post( 'https://auth.loopify.com/token', $params );
+			$response = WPF_CRM_Base::parse_oauth_token_response( $response );
 
 			if ( is_wp_error( $response ) ) {
-				return false;
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 			}
-
-			$response = json_decode( wp_remote_retrieve_body( $response ) );
 
 			wp_fusion()->settings->set( 'loopify_refresh_token', $response->refresh_token );
 			wp_fusion()->settings->set( 'loopify_token', $response->access_token );
@@ -115,7 +118,7 @@ class WPF_Loopify_Admin {
 
 			$new_settings['loopify_header']['desc']  = '<table class="form-table"><tr>';
 			$new_settings['loopify_header']['desc'] .= '<th scope="row"><label>Authorize</label></th>';
-			$new_settings['loopify_header']['desc'] .= '<td><a class="button button-primary" href="https://auth.loopify.com/connect/authorize?response_type=code&redirect_uri=' . urlencode( admin_url( 'options-general.php?page=wpf-settings&crm=loopify' ) ) . '&client_id=' . $this->crm->client_id . '&scope=User">Authorize with Loopify</a><br /><span class="description">You\'ll be taken to Loopify to authorize WP Fusion and generate access keys for this site.</td>';
+			$new_settings['loopify_header']['desc'] .= '<td><a class="button button-primary" href="https://auth.loopify.com/connect/authorize?response_type=code&redirect_uri=' . urlencode( admin_url( 'options-general.php?page=wpf-settings&crm=loopify' ) ) . '&client_id=' . $this->crm->client_id . '&scope=User&state=' . wp_create_nonce( 'wpf_oauth_' . $this->slug ) . '">Authorize with Loopify</a><br /><span class="description">You\'ll be taken to Loopify to authorize WP Fusion and generate access keys for this site.</td>';
 			$new_settings['loopify_header']['desc'] .= '</tr></table></div><table class="form-table">';
 
 		} else {
@@ -191,6 +194,7 @@ class WPF_Loopify_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_token = sanitize_text_field( $_POST['loopify_token'] );
 

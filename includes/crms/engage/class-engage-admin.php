@@ -154,6 +154,7 @@ class WPF_Engage_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$engage_username = sanitize_text_field( wp_unslash( $_POST['engage_username'] ) );
 		$engage_password = sanitize_text_field( wp_unslash( $_POST['engage_password'] ) );

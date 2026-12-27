@@ -250,6 +250,7 @@ class WPF_Emercury_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$api_key   = isset( $_POST['emercury_key'] ) ? sanitize_text_field( wp_unslash( $_POST['emercury_key'] ) ) : false;
 		$api_email = isset( $_POST['emercury_email'] ) ? sanitize_email( wp_unslash( $_POST['emercury_email'] ) ) : false;

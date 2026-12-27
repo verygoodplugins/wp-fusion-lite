@@ -73,7 +73,8 @@ class Secure_Block {
 
 function wp_fusion_secure_blocks_for_gutenberg_render( $attributes, $content ) {
 
-	if ( is_admin() ) {
+	// $content has both halves of the block. is_admin() is also true for visitors in admin-ajax.php and admin-post.php.
+	if ( is_admin() && current_user_can( 'edit_posts' ) ) {
 		return $content;
 	}
 

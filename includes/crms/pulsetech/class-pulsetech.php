@@ -237,18 +237,14 @@ class WPF_PulseTechnologyCRM {
 
 		$response = wp_safe_remote_post( $this->oauth_url_token, $params );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
-		}
+		$body_json = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
-
-		if ( isset( $body_json->error ) ) {
-			return new WP_Error( 'error', $body_json->error_description );
+		if ( is_wp_error( $body_json ) ) {
+			return $body_json;
 		}
 
 		wp_fusion()->settings->set( 'pulsetech_token', $body_json->access_token );
-		wp_fusion()->settings->set( 'pulsetech_refresh_token', $body_json->refresh_token );
+		wp_fusion()->settings->set( 'pulsetech_refresh_token', $body_json->refresh_token ? $body_json->refresh_token : $refresh_token );
 
 		return $body_json->access_token;
 	}

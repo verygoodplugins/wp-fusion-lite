@@ -415,6 +415,7 @@ class WPF_Groundhogg_REST_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$url      = isset( $_POST['groundhogg_rest_url'] ) ? esc_url_raw( wp_unslash( $_POST['groundhogg_rest_url'] ) ) : '';
 		$username = isset( $_POST['groundhogg_rest_username'] ) ? sanitize_text_field( wp_unslash( $_POST['groundhogg_rest_username'] ) ) : '';

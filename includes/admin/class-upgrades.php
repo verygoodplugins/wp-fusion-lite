@@ -310,6 +310,46 @@ class WPF_Upgrades {
 			update_option( 'wpf_hubspot_v3_migration_needed', true, false );
 		}
 	}
+
+	/**
+	 * Hides passwords and keys in existing log entries, and refreshes HubSpot
+	 * OAuth tokens against the date-based token endpoint.
+	 *
+	 * Runs once on the next admin load after the version change. The refresh
+	 * skips staging sites so a copied database cannot rotate the production
+	 * refresh token. A failed refresh is logged and saved tokens stay put.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return void
+	 */
+	public static function v_3_48_4() {
+
+		WPF_Log_Handler::schedule_old_entries_cleanup();
+
+		if ( 'hubspot' !== wpf_get_option( 'crm' ) || empty( wpf_get_option( 'hubspot_refresh_token' ) ) ) {
+			return;
+		}
+
+		if ( wpf_is_staging_mode() ) {
+			return;
+		}
+
+		if ( ! is_object( wp_fusion()->crm ) ) {
+			return;
+		}
+
+		$result = wp_fusion()->crm->refresh_token();
+
+		if ( is_wp_error( $result ) ) {
+			wpf_log(
+				'error',
+				0,
+				'HubSpot token refresh during upgrade failed. ' . $result->get_error_message(),
+				array( 'source' => 'hubspot' )
+			);
+		}
+	}
 }
 
 new WPF_Upgrades();

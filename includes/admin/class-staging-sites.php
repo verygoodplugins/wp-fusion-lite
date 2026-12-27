@@ -68,7 +68,7 @@ class WPF_Staging_Sites {
 	 */
 	public function process_actions() {
 
-		if ( ! empty( $_REQUEST['_wpfnonce'] ) && wp_verify_nonce( $_REQUEST['_wpfnonce'], 'wpf_duplicate_site' ) && isset( $_GET['wpf_duplicate_site'] ) ) {
+		if ( ! empty( $_REQUEST['_wpfnonce'] ) && wp_verify_nonce( $_REQUEST['_wpfnonce'], 'wpf_duplicate_site' ) && isset( $_GET['wpf_duplicate_site'] ) && current_user_can( 'manage_options' ) ) {
 
 			if ( 'update' === $_GET['wpf_duplicate_site'] ) {
 

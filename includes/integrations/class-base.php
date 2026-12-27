@@ -86,6 +86,23 @@ abstract class WPF_Integrations_Base {
 	}
 
 	/**
+	 * Keeps the integration's fields from being synced from a submitted form.
+	 *
+	 * Hook this to wpf_request_protected_fields when the fields are saved as they're loaded from the
+	 * CRM, but aren't up to the user, like points. Changes made by the other plugin are still synced.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @see WPF_User::filter_request_fields()
+	 *
+	 * @param string[] $fields The protected field keys.
+	 * @return string[] The protected field keys.
+	 */
+	public function protect_request_fields( $fields ) {
+		return array_merge( $fields, array_keys( $this->add_meta_fields( array() ) ) );
+	}
+
+	/**
 	 * Map meta fields collected at registration / profile update to internal fields
 	 *
 	 * @access  public
@@ -124,6 +141,46 @@ abstract class WPF_Integrations_Base {
 		} else {
 			return true;
 		}
+	}
+
+	/**
+	 * Gets the link that processes the WP Fusion actions for a record again.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int    $object_id The order, subscription, or ticket ID.
+	 * @param string $query_arg The query arg that triggers the action.
+	 * @return string The URL. Not escaped.
+	 */
+	public function get_process_again_url( $object_id, $query_arg = 'order_action' ) {
+
+		return add_query_arg(
+			array(
+				$query_arg  => 'wpf_process',
+				'wpf_nonce' => wp_create_nonce( 'wpf_process_' . $object_id ),
+			)
+		);
+	}
+
+	/**
+	 * Checks if the request came from a record's process again link.
+	 *
+	 * An expired or missing nonce is ignored and does not end the request, since
+	 * this runs while the edit screen is being output.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int    $object_id The order, subscription, or ticket ID.
+	 * @param string $query_arg The query arg that triggers the action.
+	 * @return bool Whether to process the actions again.
+	 */
+	public function is_process_again_request( $object_id, $query_arg = 'order_action' ) {
+
+		if ( ! isset( $_GET[ $query_arg ], $_GET['wpf_nonce'] ) || 'wpf_process' !== $_GET[ $query_arg ] ) {
+			return false;
+		}
+
+		return false !== wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['wpf_nonce'] ) ), 'wpf_process_' . $object_id );
 	}
 
 	/**
@@ -167,6 +224,125 @@ abstract class WPF_Integrations_Base {
 	}
 
 	/**
+	 * Whether the current user can see WP Fusion's settings on posts.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return bool
+	 */
+	protected function can_see_wpf_post_settings() {
+		return ! wpf_get_option( 'admin_permissions' ) || current_user_can( 'manage_options' );
+	}
+
+	/**
+	 * Prints the nonce that save_wpf_post_settings() requires. Call this in the meta box.
+	 *
+	 * @since 3.48.4
+	 */
+	protected function wpf_post_settings_nonce_field() {
+		wp_nonce_field( 'wpf_settings_' . $this->slug, 'wpf_settings_nonce_' . $this->slug, false );
+	}
+
+	/**
+	 * Saves or clears the settings from this integration's meta box on a post.
+	 *
+	 * Other plugins also save posts from their public forms. Those requests don't have the
+	 * nonce from the meta box, so they can't choose the tags or remove the saved ones.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int    $post_id The post ID.
+	 * @param string $key     The name of the posted settings, and of the meta key.
+	 */
+	protected function save_wpf_post_settings( $post_id, $key ) {
+
+		$nonce = 'wpf_settings_nonce_' . $this->slug;
+
+		if ( ! isset( $_POST[ $nonce ] ) || ! wp_verify_nonce( sanitize_key( $_POST[ $nonce ] ), 'wpf_settings_' . $this->slug ) ) {
+			return;
+		}
+
+		if ( ! current_user_can( 'edit_post', $post_id ) || ! $this->can_see_wpf_post_settings() ) {
+			return;
+		}
+
+		if ( empty( $_POST[ $key ] ) ) {
+			delete_post_meta( $post_id, $key );
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by sanitize_wpf_settings().
+		update_post_meta( $post_id, $key, wp_slash( $this->sanitize_wpf_settings( wp_unslash( $_POST[ $key ] ) ) ) );
+	}
+
+	/**
+	 * Sanitizes posted settings, where every array is a list of tags.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed $posted The posted settings, without slashes.
+	 * @return array The settings.
+	 */
+	protected function sanitize_wpf_settings( $posted ) {
+
+		$settings = array();
+
+		foreach ( (array) $posted as $id => $value ) {
+			$settings[ sanitize_key( $id ) ] = is_array( $value ) ? array_values( wpf_clean_tags( $value ) ) : sanitize_text_field( $value );
+		}
+
+		return $settings;
+	}
+
+	/**
+	 * Whether the request is the edit form of a term, by someone who can change its settings.
+	 *
+	 * Quick Edit, and other plugins that update a term, don't have the WP Fusion fields, so
+	 * saving those requests would remove the settings.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $term_id The term ID.
+	 * @return bool Whether the settings can be saved.
+	 */
+	protected function can_save_wpf_term_settings( $term_id ) {
+
+		if ( ! isset( $_POST['_wpnonce'] ) || ! wp_verify_nonce( sanitize_key( $_POST['_wpnonce'] ), 'update-tag_' . $term_id ) ) {
+			return false;
+		}
+
+		// The edit_term capability needs WordPress 4.7.
+		$can_edit = current_user_can( 'edit_term', $term_id ) || current_user_can( get_taxonomy( get_term( $term_id )->taxonomy )->cap->edit_terms );
+
+		return $can_edit && $this->can_see_wpf_post_settings();
+	}
+
+	/**
+	 * Saves or clears the settings from this integration's fields on a term.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int    $term_id The term ID.
+	 * @param string $key     The name of the posted settings, and of the meta key.
+	 */
+	protected function save_wpf_term_settings( $term_id, $key ) {
+
+		if ( ! $this->can_save_wpf_term_settings( $term_id ) ) {
+			return;
+		}
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Checked by can_save_wpf_term_settings().
+		if ( empty( $_POST[ $key ] ) ) {
+			delete_term_meta( $term_id, $key );
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by sanitize_wpf_settings().
+		update_term_meta( $term_id, $key, wp_slash( $this->sanitize_wpf_settings( wp_unslash( $_POST[ $key ] ) ) ) );
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+	}
+
+	/**
 	 * Migrates tag IDs in this integration's storage.
 	 *
 	 * Override in integrations with complex or non-standard tag
@@ -187,6 +363,7 @@ abstract class WPF_Integrations_Base {
 	 * Handles signups from plugins which support guest registrations
 	 *
 	 * @since   3.26.6
+	 * @since   3.48.4 Submitted roles and lists are removed. Use the filter to set the lists.
 	 *
 	 * @param string $email_address The email address of the contact.
 	 * @param array  $update_data   The update data.
@@ -202,6 +379,7 @@ abstract class WPF_Integrations_Base {
 			return false;
 		}
 
+		$update_data = wp_fusion()->user->remove_role_fields( (array) $update_data, 0 );
 		$update_data = apply_filters( "wpf_{$this->slug}_guest_registration_data", $update_data, $email_address, $contact_id );
 
 		// Log whether we're creating or updating a contact, with edit link.

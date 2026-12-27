@@ -78,10 +78,19 @@ class WPF_User_Profile {
 			return;
 		}
 
-		check_admin_referer( 'wpf_profile_action' );
-
 		$user_id = absint( $_GET['user_id'] );
 		$action  = sanitize_key( $_GET['wpf_profile_action'] );
+
+		check_admin_referer( 'wpf_profile_action_' . $user_id );
+
+		// This runs before user-edit.php checks permissions.
+		if ( ! self::current_user_can_resync_contact( $user_id ) ) {
+			wp_die( esc_html__( 'Sorry, you are not allowed to edit this user.', 'wp-fusion-lite' ), 403 );
+		}
+
+		if ( ! in_array( $action, array( 'register', 'pull', 'push', 'show_meta' ), true ) ) {
+			return;
+		}
 
 		wpf_disable_api_queue(); // get API responses immediately.
 
@@ -127,7 +136,7 @@ class WPF_User_Profile {
 					esc_html( wp_fusion()->crm->name )
 				);
 
-				$message .= '<br /><pre>' . wpf_print_r( $result, true ) . '</pre>';
+				$message .= '<br /><pre>' . esc_textarea( wpf_print_r( $result, true ) ) . '</pre>';
 
 			} else {
 
@@ -173,7 +182,9 @@ class WPF_User_Profile {
 
 			$result = wp_fusion()->user->get_user_meta( $user_id );
 
-			$message = '<pre>' . wpf_print_r( $result, true ) . '</pre>';
+			unset( $result['session_tokens'], $result['_application_passwords'] ); // Hashed credentials.
+
+			$message = '<pre>' . esc_textarea( wpf_print_r( $result, true ) ) . '</pre>';
 
 		}
 
@@ -226,6 +237,11 @@ class WPF_User_Profile {
 		wp_fusion()->logger->add_source( 'user-profile' );
 
 		wpf_disable_api_queue(); // get API responses immediately.
+
+		// The tags field is only shown to users who can edit other users, so ignore it from anyone else.
+		if ( ! self::current_user_can_resync_contact( $user_id ) ) {
+			unset( $_POST['wpf_tags_field_edited'], $_POST[ WPF_TAGS_META_KEY ] );
+		}
 
 		// See if tags have manually been modified on the user edit screen.
 		if ( ! empty( $_POST['wpf_tags_field_edited'] ) ) {
@@ -481,7 +497,7 @@ class WPF_User_Profile {
 
 						<?php printf( esc_html__( 'No %s contact record found.', 'wp-fusion-lite' ), esc_html( wp_fusion()->crm->name ) ); ?>
 
-						<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action' ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=register' ) ) ); ?>">
+						<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action_' . $user->ID ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=register' ) ) ); ?>">
 							<?php esc_html_e( 'Create new contact', 'wp-fusion-lite' ); ?>.
 						</a>
 
@@ -527,19 +543,19 @@ class WPF_User_Profile {
 				<th><label for="resync_contact"><?php esc_html_e( 'Additional Actions', 'wp-fusion-lite' ); ?></label></th>
 				<td>
 
-					<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action' ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=push' ) ) ); ?>">
+					<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action_' . $user->ID ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=push' ) ) ); ?>">
 						<?php esc_html_e( 'Push User Meta', 'wp-fusion-lite' ); ?>
 					</a>
 
 					<span class="dashicons dashicons-editor-help wpf-tip wpf-tip-bottom" data-tip="<?php printf( esc_attr__( 'Extracts any enabled meta fields from the database and syncs them to %s.', 'wp-fusion-lite' ), esc_attr( wp_fusion()->crm->name ) ); ?>"></span> | 
 
-					<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action' ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=pull' ) ) ); ?>">
+					<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action_' . $user->ID ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=pull' ) ) ); ?>">
 						<?php esc_html_e( 'Pull User Meta', 'wp-fusion-lite' ); ?>
 					</a>
 
 					<span class="dashicons dashicons-editor-help wpf-tip wpf-tip-bottom" data-tip="<?php printf( esc_attr__( 'Loads any enabled meta fields from %s and saves them to the user record.', 'wp-fusion-lite' ), esc_attr( wp_fusion()->crm->name ) ); ?>"></span> | 
 
-					<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action' ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=show_meta' ) ) ); ?>">
+					<a href="<?php echo esc_url( add_query_arg( '_wpnonce', wp_create_nonce( 'wpf_profile_action_' . $user->ID ), admin_url( 'user-edit.php?user_id=' . $user->ID . '&wpf_profile_action=show_meta' ) ) ); ?>">
 						<?php esc_html_e( 'Show User Meta', 'wp-fusion-lite' ); ?>
 					</a>
 

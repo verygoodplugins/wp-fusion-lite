@@ -82,6 +82,24 @@ class WPF_HubSpot {
 	public $edit_url = '';
 
 	/**
+	 * Option row that allows one HubSpot refresh at a time.
+	 *
+	 * @since 3.48.4
+	 * @var string
+	 * @access private
+	 */
+	private const OAUTH_LOCK_OPTION = 'wpf_hubspot_oauth_lock';
+
+	/**
+	 * Access token refreshed during this request.
+	 *
+	 * @since 3.48.4
+	 * @var string
+	 * @access private
+	 */
+	private $refreshed_access_token = '';
+
+	/**
 	 * Get things started
 	 *
 	 * @since   2.0
@@ -423,6 +441,120 @@ class WPF_HubSpot {
 	}
 
 	/**
+	 * HubSpot date-based OAuth token endpoint.
+	 *
+	 * Replaces the v1 token URL retired on 16 February 2027.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return string Token endpoint URL.
+	 */
+	public function get_oauth_token_url() {
+
+		return 'https://api.hubapi.com/oauth/2026-03/token';
+	}
+
+	/**
+	 * Error text from a HubSpot OAuth token response.
+	 *
+	 * Prefers the OAuth error_description, then HubSpot's message field.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed $body Decoded response body.
+	 * @return string Error detail, or an empty string when none is present.
+	 */
+	public function get_oauth_error_detail( $body ) {
+
+		if ( is_object( $body ) && ! empty( $body->error_description ) ) {
+			return (string) $body->error_description;
+		}
+
+		if ( is_object( $body ) && ! empty( $body->message ) ) {
+			return (string) $body->message;
+		}
+
+		return '';
+	}
+
+	/**
+	 * Exchange or refresh an OAuth token.
+	 *
+	 * Tries the date-based endpoint first. Until 16 February 2027, a failed
+	 * response is retried against the v1 endpoint so an existing grant still
+	 * connects. After that date the v1 endpoint is not called.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $body Form-encoded token request fields.
+	 * @return array|WP_Error HTTP response from the endpoint that was used.
+	 */
+	public function request_oauth_token( $body ) {
+
+		$params = array(
+			'user-agent' => 'WP Fusion; ' . home_url(),
+			'headers'    => array(
+				'Content-Type' => 'application/x-www-form-urlencoded',
+			),
+			'body'       => $body,
+		);
+
+		$response = wp_safe_remote_post( $this->get_oauth_token_url(), $params );
+
+		if ( $this->oauth_token_response_succeeded( $response ) || ! $this->oauth_v1_fallback_allowed() ) {
+			return $response;
+		}
+
+		wpf_log(
+			'notice',
+			wpf_get_current_user_id(),
+			'HubSpot token request failed on the 2026-03 endpoint. Retrying the v1 endpoint.',
+			array( 'source' => 'hubspot' )
+		);
+
+		return wp_safe_remote_post( 'https://api.hubapi.com/oauth/v1/token', $params );
+	}
+
+	/**
+	 * Whether a token response contains an access token.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @param array|WP_Error $response HTTP response.
+	 * @return bool
+	 */
+	private function oauth_token_response_succeeded( $response ) {
+
+		if ( is_wp_error( $response ) ) {
+			return false;
+		}
+
+		$body = json_decode( wp_remote_retrieve_body( $response ) );
+
+		return is_object( $body ) && ! empty( $body->access_token );
+	}
+
+	/**
+	 * Whether the v1 token endpoint can still be used as a fallback.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @return bool
+	 */
+	private function oauth_v1_fallback_allowed() {
+
+		$cutoff    = apply_filters(
+			'wpf_hubspot_v1_oauth_cutoff',
+			'2027-02-16 00:00:00 UTC'
+		);
+		$cutoff_ts = strtotime( $cutoff );
+
+		return false !== $cutoff_ts && time() < $cutoff_ts;
+	}
+
+	/**
 	 * Refresh an access token from a refresh token
 	 *
 	 * @access  public
@@ -430,73 +562,313 @@ class WPF_HubSpot {
 	 */
 	public function refresh_token() {
 
-		$refresh_token = wpf_get_option( 'hubspot_refresh_token' );
-
-		$params = array(
-			'user-agent' => 'WP Fusion; ' . home_url(),
-			'headers'    => array(
-				'Content-Type' => 'application/x-www-form-urlencoded',
-			),
-			'body'       => array(
-				'grant_type'    => 'refresh_token',
-				'client_id'     => $this->client_id,
-				'client_secret' => $this->client_secret,
-				'redirect_uri'  => apply_filters( 'wpf_hubspot_redirect_uri', 'https://wpfusion.com/oauth/?action=wpf_get_hubspot_token' ),
-				'refresh_token' => $refresh_token,
-			),
-		);
-
-		$response = wp_remote_post( 'https://api.hubapi.com/oauth/v1/token', $params );
-
-		if ( is_wp_error( $response ) ) {
-			return $response;
+		if ( '' !== $this->refreshed_access_token ) {
+			return $this->refreshed_access_token;
 		}
 
-		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
+		$original_refresh = $this->get_stored_oauth_token( 'hubspot_refresh_token' );
+		$original_access  = $this->get_stored_oauth_token( 'hubspot_token' );
 
-		if ( ! is_object( $body_json ) ) {
-			wpf_log( 'error', wpf_get_current_user_id(), 'HubSpot refresh token failed. Response was not valid JSON.' );
-			return new WP_Error(
-				'error',
-				__( 'HubSpot token refresh failed. The response was not valid JSON.', 'wp-fusion-lite' )
-			);
+		if ( '' === $original_refresh ) {
+			$original_refresh = (string) wpf_get_option( 'hubspot_refresh_token' );
 		}
 
-		if ( ! isset( $body_json->access_token ) ) {
-			$redacted = json_decode( wp_json_encode( $body_json ), true );
+		$waited = 0;
 
-			if ( is_array( $redacted ) ) {
-				foreach ( array( 'access_token', 'refresh_token', 'client_secret' ) as $key ) {
-					if ( isset( $redacted[ $key ] ) ) {
-						$redacted[ $key ] = '[redacted]';
-					}
+		while ( ! $this->acquire_oauth_lock() ) {
+
+			$current_access = $this->get_stored_oauth_token( 'hubspot_token' );
+
+			// Another request finished the exchange and released the lock.
+			if ( '' !== $current_access && $current_access !== $original_access && ! $this->oauth_lock_is_held() ) {
+				return $this->remember_access_token( $current_access );
+			}
+
+			if ( $waited >= 15 ) {
+
+				if ( '' !== $current_access && $current_access !== $original_access ) {
+					return $this->remember_access_token( $current_access );
+				}
+
+				return new WP_Error(
+					'error',
+					__( 'HubSpot token refresh is already in progress. Please try again.', 'wp-fusion-lite' )
+				);
+			}
+
+			sleep( 1 );
+			++$waited;
+		}
+
+		try {
+
+			$refresh_token = $this->get_stored_oauth_token( 'hubspot_refresh_token' );
+
+			if ( '' === $refresh_token ) {
+				$refresh_token = $original_refresh;
+			}
+
+			// Lost the race before this process took the lock.
+			if ( '' !== $original_refresh && $refresh_token !== $original_refresh ) {
+				$current_access = $this->get_stored_oauth_token( 'hubspot_token' );
+
+				if ( '' !== $current_access ) {
+					return $this->remember_access_token( $current_access );
 				}
 			}
 
-			wpf_log(
-				'error',
-				wpf_get_current_user_id(),
-				'HubSpot refresh token failed. Access token missing. Response: ' .
-					wpf_print_r( $redacted, true )
+			$response = $this->request_oauth_token(
+				array(
+					'grant_type'    => 'refresh_token',
+					'client_id'     => $this->client_id,
+					'client_secret' => $this->client_secret,
+					'refresh_token' => $refresh_token,
+				)
 			);
-			return new WP_Error(
-				'error',
-				__( 'HubSpot token refresh failed. Access token missing from response.', 'wp-fusion-lite' )
-			);
+
+			if ( is_wp_error( $response ) ) {
+				return $response;
+			}
+
+			$body_json = json_decode( wp_remote_retrieve_body( $response ) );
+
+			if ( ! is_object( $body_json ) ) {
+				wpf_log( 'error', wpf_get_current_user_id(), 'HubSpot refresh token failed. Response was not valid JSON.' );
+				return new WP_Error(
+					'error',
+					__( 'HubSpot token refresh failed. The response was not valid JSON.', 'wp-fusion-lite' )
+				);
+			}
+
+			if ( empty( $body_json->access_token ) ) {
+				$redacted = json_decode( wp_json_encode( $body_json ), true );
+
+				if ( is_array( $redacted ) ) {
+					foreach ( array( 'access_token', 'refresh_token', 'client_secret' ) as $key ) {
+						if ( isset( $redacted[ $key ] ) ) {
+							$redacted[ $key ] = '[redacted]';
+						}
+					}
+				}
+
+				$detail  = $this->get_oauth_error_detail( $body_json );
+				$message = '' !== $detail
+					? $detail
+					: __( 'HubSpot token refresh failed. Access token missing from response.', 'wp-fusion-lite' );
+
+				wpf_log(
+					'error',
+					wpf_get_current_user_id(),
+					'HubSpot refresh token failed. ' . $message . ' Response: ' .
+						wpf_print_r( $redacted, true )
+				);
+				return new WP_Error( 'error', $message );
+			}
+
+			$this->get_params( $body_json->access_token );
+
+			wp_fusion()->settings->set( 'hubspot_token', $body_json->access_token );
+
+			// HubSpot may return a new refresh token. Saving it keeps the next refresh valid.
+			if ( ! empty( $body_json->refresh_token ) && is_string( $body_json->refresh_token ) ) {
+				wp_fusion()->settings->set( 'hubspot_refresh_token', $body_json->refresh_token );
+			}
+
+			// Check if it saved.
+			$options = get_option( 'wpf_options', array() );
+
+			if ( $options['hubspot_token'] !== $body_json->access_token ) {
+				wpf_log( 'error', wpf_get_current_user_id(), 'HubSpot refresh token failed. The token was not saved.' );
+			}
+
+			$this->refreshed_access_token = $body_json->access_token;
+
+			return $body_json->access_token;
+
+		} finally {
+
+			$this->release_oauth_lock();
+		}
+	}
+
+	/**
+	 * Keep an access token another request just saved.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @param string $access_token Access token to use for this request.
+	 * @return string Access token.
+	 */
+	private function remember_access_token( $access_token ) {
+
+		$this->refreshed_access_token = $access_token;
+		$this->get_params( $access_token );
+
+		return $access_token;
+	}
+
+	/**
+	 * Read one OAuth value from the options row, bypassing the memory cache.
+	 *
+	 * In-memory settings stay stale after another process saves a new token.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @param string $key Settings key.
+	 * @return string Stored value, or an empty string.
+	 */
+	private function get_stored_oauth_token( $key ) {
+
+		global $wpdb;
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$raw = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
+				'wpf_options'
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+		if ( ! empty( $wpdb->last_error ) || ! is_string( $raw ) ) {
+
+			$value = wpf_get_option( $key );
+
+			return is_string( $value ) ? $value : '';
 		}
 
-		$this->get_params( $body_json->access_token );
+		$stored = maybe_unserialize( $raw );
 
-		wp_fusion()->settings->set( 'hubspot_token', $body_json->access_token );
-
-		// Check if it saved.
-		$options = get_option( 'wpf_options', array() );
-
-		if ( $options['hubspot_token'] !== $body_json->access_token ) {
-			wpf_log( 'error', wpf_get_current_user_id(), 'HubSpot refresh token failed. The token was not saved.' );
+		if ( ! is_array( $stored ) || ! isset( $stored[ $key ] ) || ! is_string( $stored[ $key ] ) ) {
+			return '';
 		}
 
-		return $body_json->access_token;
+		return $stored[ $key ];
+	}
+
+	/**
+	 * Take the refresh lock, stealing it when the holder has gone away.
+	 *
+	 * Current WordPress implements add_option() as an insert that updates on
+	 * a duplicate key, so a second caller would overwrite the row and both
+	 * requests would refresh.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @return bool True when this request holds the lock.
+	 */
+	private function acquire_oauth_lock() {
+
+		global $wpdb;
+
+		$this->steal_stale_oauth_lock();
+		$this->clear_oauth_lock_cache();
+
+		$now      = (string) time();
+		$suppress = $wpdb->suppress_errors( true );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
+				self::OAUTH_LOCK_OPTION,
+				$now,
+				'no'
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+		$wpdb->suppress_errors( $suppress );
+
+		if ( 1 !== (int) $inserted ) {
+			return false;
+		}
+
+		wp_cache_set( self::OAUTH_LOCK_OPTION, $now, 'options' );
+
+		$notoptions = wp_cache_get( 'notoptions', 'options' );
+
+		if ( is_array( $notoptions ) && isset( $notoptions[ self::OAUTH_LOCK_OPTION ] ) ) {
+			unset( $notoptions[ self::OAUTH_LOCK_OPTION ] );
+			wp_cache_set( 'notoptions', $notoptions, 'options' );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Drop a lock left by a process that died during the token request.
+	 *
+	 * A live lock is kept for 30 seconds, long enough for the token request
+	 * to finish or time out.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 */
+	private function steal_stale_oauth_lock() {
+
+		$this->clear_oauth_lock_cache();
+
+		$started = get_option( self::OAUTH_LOCK_OPTION, false );
+
+		if ( ! is_numeric( $started ) ) {
+			return;
+		}
+
+		if ( ( time() - (int) $started ) > 30 ) {
+			delete_option( self::OAUTH_LOCK_OPTION );
+			$this->clear_oauth_lock_cache();
+		}
+	}
+
+	/**
+	 * Whether another request still holds the refresh lock.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @return bool
+	 */
+	private function oauth_lock_is_held() {
+
+		$this->clear_oauth_lock_cache();
+
+		$started = get_option( self::OAUTH_LOCK_OPTION, false );
+
+		return false !== $started && '' !== $started;
+	}
+
+	/**
+	 * Forget the cached lock row so the next read hits the database.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 */
+	private function clear_oauth_lock_cache() {
+
+		wp_cache_delete( self::OAUTH_LOCK_OPTION, 'options' );
+
+		$notoptions = wp_cache_get( 'notoptions', 'options' );
+
+		if ( is_array( $notoptions ) && isset( $notoptions[ self::OAUTH_LOCK_OPTION ] ) ) {
+			unset( $notoptions[ self::OAUTH_LOCK_OPTION ] );
+			wp_cache_set( 'notoptions', $notoptions, 'options' );
+		}
+	}
+
+	/**
+	 * Release the refresh lock.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 */
+	private function release_oauth_lock() {
+
+		delete_option( self::OAUTH_LOCK_OPTION );
+		$this->clear_oauth_lock_cache();
 	}
 
 	/**
@@ -593,7 +965,14 @@ class WPF_HubSpot {
 
 		if ( strpos( $url, 'api.hubapi' ) !== false ) {
 
-			$code      = wp_remote_retrieve_response_code( $response );
+			$code = wp_remote_retrieve_response_code( $response );
+
+			// A 401 from the token endpoint must not start another refresh.
+			// 429 and 503 still use the retry below.
+			if ( 401 === $code && false !== strpos( $url, '/oauth/' ) && false !== strpos( $url, '/token' ) ) {
+				return $response;
+			}
+
 			$body_json = json_decode( wp_remote_retrieve_body( $response ) );
 			$body_json = is_object( $body_json ) ? $body_json : (object) array();
 

@@ -146,8 +146,10 @@ class WPF_Admin_Interfaces {
 			$settings['lock_content'] = false;
 		}
 
-		if ( isset( $settings['redirect'] ) ) {
-			$settings['redirect'] = sanitize_text_field( $settings['redirect'] );
+		foreach ( $settings as $key => $setting ) {
+			if ( is_string( $setting ) && ! in_array( $key, array( 'message', 'redirect_url' ), true ) ) {
+				$settings[ $key ] = sanitize_text_field( $setting );
+			}
 		}
 
 		if ( isset( $settings['redirect_url'] ) ) {
@@ -170,18 +172,67 @@ class WPF_Admin_Interfaces {
 	 * Helper for sanitizing an array of tags settings before being saved to the
 	 * database.
 	 *
+	 * Tags that could turn into HTML are dropped, unless the user may post any HTML or the
+	 * CRM really has a tag with that name. Required tags are kept in a form that matches nobody,
+	 * because content without any required tags is open to every logged in user.
+	 *
 	 * @since  3.37.31
+	 * @since  3.48.4 Drops empty, duplicate and unsafe tags.
 	 *
 	 * @param  array $settings The settings.
 	 * @return array The sanitized settings.
 	 */
 	public static function sanitize_tags_settings( $settings ) {
 
+		$any_html       = current_user_can( 'unfiltered_html' );
+		$available_tags = $any_html ? array() : (array) wpf_get_option( 'available_tags', array() );
+
 		foreach ( $settings as $i => $setting ) {
-			if ( is_array( $setting ) ) {
-				$settings[ $i ] = array_unique( array_filter( $settings[ $i ] ) );
-				$settings[ $i ] = array_map( 'sanitize_text_field', $setting );
+
+			if ( ! is_array( $setting ) ) {
+				continue;
 			}
+
+			$is_list = array_values( $setting ) === $setting;
+			$posted  = $setting;
+			$setting = array_map( 'sanitize_text_field', $setting );
+
+			if ( ! $any_html ) {
+
+				$is_required = in_array( $i, array( 'allow_tags', 'allow_tags_all' ), true );
+
+				$setting = array_map(
+					function ( $tag, $posted ) use ( $available_tags, $is_required ) {
+
+						// The whole tag looked like HTML.
+						if ( $is_required && '' === $tag && is_string( $posted ) && '' !== trim( $posted ) ) {
+							return '(invalid tag)';
+						}
+
+						$name = htmlspecialchars_decode( wp_unslash( $tag ), ENT_QUOTES );
+
+						if ( wpf_is_safe_tag_name( $tag ) || isset( $available_tags[ wp_unslash( $tag ) ] ) || isset( $available_tags[ $name ] ) ) {
+							return $tag;
+						}
+
+						if ( ! $is_required ) {
+							return false;
+						}
+
+						// The addition keeps it from matching another tag, which would give access to different people.
+						return trim( str_replace( array( '<', '>', '&', '%' ), '', htmlspecialchars_decode( $tag, ENT_NOQUOTES ) ) . ' (invalid tag)' );
+					},
+					$setting,
+					$posted
+				);
+
+				// With two arrays, array_map() doesn't keep the keys.
+				$setting = array_combine( array_keys( $posted ), $setting );
+				$setting = array_diff_key( $setting, array_filter( $setting, 'is_bool' ) );
+			}
+
+			// Settings with named keys can have empty values.
+			$settings[ $i ] = $is_list ? array_values( array_unique( array_diff( $setting, array( '' ) ) ) ) : $setting;
 		}
 
 		return $settings;
@@ -629,6 +680,11 @@ class WPF_Admin_Interfaces {
 	 */
 	public function save_taxonomy_form_fields( $term_id ) {
 
+		// Quick Edit, and other plugins that update a term, don't have the WP Fusion fields.
+		if ( ! self::verify_nonce( '_wpnonce', 'update-tag_' . $term_id ) || ! current_user_can( get_taxonomy( get_term( $term_id )->taxonomy )->cap->edit_terms ) ) {
+			return;
+		}
+
 		$taxonomy_rules = get_option( 'wpf_taxonomy_rules', array() );
 
 		if ( isset( $_POST['wpf-settings'] ) ) {
@@ -700,13 +756,13 @@ class WPF_Admin_Interfaces {
 					$tags           = array_merge( $tags, $allow_tags_all );
 				}
 
-				$content = sprintf( __( 'This %1$s is protected by %2$s tags: ', 'wp-fusion-lite' ), $post_type_object, wp_fusion()->crm->name );
+				$content = sprintf( __( 'This %1$s is protected by %2$s tags: ', 'wp-fusion-lite' ), esc_html( $post_type_object ), esc_html( wp_fusion()->crm->name ) );
 
-				$content .= implode( ', ', $tags );
+				$content .= implode( ', ', array_map( 'esc_html', $tags ) );
 
 			} else {
 
-				$content = sprintf( __( 'This %1$s is protected by WP Fusion. Users must be logged in to view this %2$s.', 'wp-fusion-lite' ), $post_type_object, $post_type_object );
+				$content = sprintf( __( 'This %1$s is protected by WP Fusion. Users must be logged in to view this %2$s.', 'wp-fusion-lite' ), esc_html( $post_type_object ), esc_html( $post_type_object ) );
 
 			}
 
@@ -718,11 +774,11 @@ class WPF_Admin_Interfaces {
 
 			} elseif ( ! empty( $settings['redirect'] ) ) {
 
-				$content .= sprintf( __( 'If access is denied, users will be redirected to %s.', 'wp-fusion-lite' ), '<strong>' . get_the_title( $settings['redirect'] ) . '</strong>' );
+				$content .= sprintf( __( 'If access is denied, users will be redirected to %s.', 'wp-fusion-lite' ), '<strong>' . esc_html( get_the_title( $settings['redirect'] ) ) . '</strong>' );
 
 			} elseif ( ! empty( $settings['redirect_url'] ) ) {
 
-				$content .= sprintf( __( 'If access is denied, users will be redirected to %s.', 'wp-fusion-lite' ), '<strong>' . $settings['redirect_url'] . '</strong>' );
+				$content .= sprintf( __( 'If access is denied, users will be redirected to %s.', 'wp-fusion-lite' ), '<strong>' . esc_html( $settings['redirect_url'] ) . '</strong>' );
 
 			} else {
 
@@ -736,7 +792,7 @@ class WPF_Admin_Interfaces {
 				$classes .= ' error';
 			}
 
-			$post_states['wpfusion'] = '<span class="' . $classes . '" data-tip="' . esc_attr( $content ) . '"></span>';
+			$post_states['wpfusion'] = '<span class="' . $classes . '" data-tip="' . wpf_tooltip_attr( $content ) . '"></span>';
 
 		}
 
@@ -755,12 +811,7 @@ class WPF_Admin_Interfaces {
 	 */
 	public function register_bulk_edit_columns() {
 
-		$supported_post_types = get_post_types( array( 'public' => true ) );
-		unset( $supported_post_types['attachment'] );
-		unset( $supported_post_types['revision'] );
-		$supported_post_types = apply_filters( 'wpf_meta_box_post_types', $supported_post_types );
-
-		foreach ( $supported_post_types as $post_type ) {
+		foreach ( $this->get_meta_box_post_types() as $post_type ) {
 			// Pages use manage_pages_columns, other post types use manage_{$post_type}_posts_columns.
 			if ( 'page' === $post_type ) {
 				add_filter( 'manage_pages_columns', array( $this, 'bulk_edit_columns' ) );
@@ -860,7 +911,7 @@ class WPF_Admin_Interfaces {
 	 */
 	public function bulk_edit_box( $column_name, $post_type ) {
 
-		if ( 'wpf_settings' !== $column_name ) {
+		if ( 'wpf_settings' !== $column_name || ! $this->current_user_can_use_meta_box() ) {
 			return;
 		}
 
@@ -912,6 +963,10 @@ class WPF_Admin_Interfaces {
 		}
 
 		check_admin_referer( 'bulk-posts' );
+
+		if ( ! $this->current_user_can_use_meta_box() ) {
+			return;
+		}
 
 		if ( isset( $_REQUEST['post_type'] ) ) {
 			$ptype = get_post_type_object( sanitize_text_field( wp_unslash( $_REQUEST['post_type'] ) ) );
@@ -1161,6 +1216,57 @@ class WPF_Admin_Interfaces {
 
 
 	/**
+	 * Gets the post types that have the main meta box.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return string[] The post types.
+	 */
+	private function get_meta_box_post_types() {
+
+		$post_types = get_post_types( array( 'public' => true ) );
+
+		unset( $post_types['attachment'] );
+		unset( $post_types['revision'] );
+
+		return apply_filters( 'wpf_meta_box_post_types', $post_types );
+	}
+
+	/**
+	 * Whether Require Admin Permissions lets the current user see and change the main meta box.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return bool
+	 */
+	private function current_user_can_use_meta_box() {
+		return ! wpf_get_option( 'admin_permissions' ) || current_user_can( 'manage_options' );
+	}
+
+	/**
+	 * Gets the wpf-settings fields that are only shown in the main meta box and the message box.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $post_type The post type.
+	 * @return array The fields, with their names as the keys.
+	 */
+	private function get_main_box_settings( $post_type ) {
+
+		$settings = array_merge(
+			array_keys( self::$meta_box_defaults ),
+			array( 'message', 'apply_children', 'apply_children_courses', 'restricted_button_text' ),
+			array( 'apply_tags_ld', 'apply_tags_sensei', 'apply_tags_suredash_complete', 'apply_tags_wpc_complete', 'apply_tags_wpcw', 'apply_tags_wpep', 'apply_tags_wplms_start', 'apply_tags_wplms_complete' ),
+			array( 'apply_tags_forum_post', 'apply_tags_topic_reply', 'apply_tags_video_start', 'apply_tags_video_end' ),
+			// Thrive Apprentice lessons and Tutor LMS courses. LifterLMS shows it to everyone who can edit the course.
+			in_array( $post_type, array( 'appr_lesson', 'courses' ), true ) ? array( 'apply_tags_complete' ) : array()
+		);
+
+		// For custom fields that are printed on the wpf_meta_box_content action.
+		return array_flip( apply_filters( 'wpf_main_meta_box_settings', $settings, $post_type ) );
+	}
+
+	/**
 	 * Adds meta boxes to the configured post types
 	 *
 	 * @access public
@@ -1168,20 +1274,13 @@ class WPF_Admin_Interfaces {
 	 */
 	public function add_meta_box() {
 
-		if ( wpf_get_option( 'admin_permissions' ) && ! current_user_can( 'manage_options' ) ) {
+		if ( ! $this->current_user_can_use_meta_box() ) {
 			return;
 		}
 
-		$post_types = get_post_types( array( 'public' => true ) );
-
-		unset( $post_types['attachment'] );
-		unset( $post_types['revision'] );
-
-		$post_types = apply_filters( 'wpf_meta_box_post_types', $post_types );
-
 		$per_post_messages = wpf_get_option( 'per_post_messages', false );
 
-		foreach ( $post_types as $post_type ) {
+		foreach ( $this->get_meta_box_post_types() as $post_type ) {
 
 			add_meta_box( 'wpf-meta', __( 'WP Fusion', 'wp-fusion-lite' ), array( $this, 'meta_box_callback' ), $post_type, 'side', 'core' );
 
@@ -1603,26 +1702,22 @@ class WPF_Admin_Interfaces {
 	 */
 	public function save_changes_to_children( $post_id, $data ) {
 
-		if ( ! isset( $_POST['post_type'] ) ) {
-			return;
-		}
-
-		$post_type = sanitize_text_field( $_POST['post_type'] );
-
 		// Apply settings to children if required
-		if ( ! empty( $data['apply_children'] ) && post_type_exists( $post_type ) ) {
+		if ( ! empty( $data['apply_children'] ) ) {
 
 			$children = get_pages(
 				array(
 					'child_of'  => $post_id,
-					'post_type' => $post_type,
+					'post_type' => get_post_type( $post_id ),
 				)
 			);
 
 			if ( ! empty( $children ) ) {
 
 				foreach ( $children as $child ) {
-					update_post_meta( $child->ID, 'wpf-settings', $data );
+					if ( current_user_can( 'edit_post', $child->ID ) ) {
+						update_post_meta( $child->ID, 'wpf-settings', $data );
+					}
 				}
 			}
 		}
@@ -1704,6 +1799,41 @@ class WPF_Admin_Interfaces {
 	}
 
 	/**
+	 * Whether the request has a valid nonce in the given field.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $field  The field name.
+	 * @param string $action The nonce action.
+	 * @return bool
+	 */
+	private static function verify_nonce( $field, $action ) {
+		return isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) && wp_verify_nonce( sanitize_key( $_POST[ $field ] ), $action );
+	}
+
+	/**
+	 * Whether the request is a post's edit form, sent by someone who can edit that post.
+	 *
+	 * The save_post action also runs when a plugin inserts a post for a visitor, and the request
+	 * data is then the visitor's.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $post_id The post ID.
+	 * @return bool
+	 */
+	public static function is_post_form( $post_id ) {
+
+		// Some screens have WP Fusion fields but not the main box with our nonce, and WordPress
+		// only renews the form's own nonce while the editor is open. So either one will do.
+		if ( ! self::verify_nonce( 'wpf_meta_box_nonce', 'wpf_meta_box' ) && ! self::verify_nonce( '_wpnonce', 'update-post_' . $post_id ) ) {
+			return false;
+		}
+
+		return ! wp_is_post_revision( $post_id ) && current_user_can( 'edit_post', $post_id );
+	}
+
+	/**
 	 * Saves WPF meta boxes
 	 *
 	 * @access public
@@ -1715,9 +1845,35 @@ class WPF_Admin_Interfaces {
 			return;
 		}
 
-		$post_data = isset( $_POST['wpf-settings'] ) ? $_POST['wpf-settings'] : array();
-		$settings  = apply_filters( 'wpf_sanitize_meta_box', $post_data );
-		$settings  = array_filter( $settings );
+		if ( ! self::is_post_form( $post_id ) ) {
+			return;
+		}
+
+		$post_data = isset( $_POST['wpf-settings'] ) ? (array) $_POST['wpf-settings'] : array();
+		$main_box  = array();
+
+		if ( ! $this->current_user_can_use_meta_box() && in_array( get_post_type( $post_id ), $this->get_meta_box_post_types(), true ) ) {
+
+			// The main box was hidden, so its settings stay as they are.
+			$main_box  = $this->get_main_box_settings( get_post_type( $post_id ) );
+			$post_data = array_diff_key( $post_data, $main_box );
+			$main_box  = array_intersect_key( (array) get_post_meta( $post_id, 'wpf-settings', true ), $main_box );
+
+			// Before WordPress 5.5, wp_slash() turns numbers into strings.
+			$main_box = map_deep(
+				$main_box,
+				function ( $value ) {
+					return is_string( $value ) ? addslashes( $value ) : $value;
+				}
+			);
+
+			if ( empty( $post_data ) ) {
+				return;
+			}
+		}
+
+		$settings = apply_filters( 'wpf_sanitize_meta_box', $post_data );
+		$settings = $main_box + array_filter( $settings );
 
 		if ( isset( $_POST['wpf_meta_box_nonce'] ) && empty( $settings ) ) {
 
@@ -1728,6 +1884,11 @@ class WPF_Admin_Interfaces {
 
 			// Update the meta field in the database.
 			update_post_meta( $post_id, 'wpf-settings', $settings );
+
+			// Only copy settings to other posts if the user could see them.
+			if ( $main_box ) {
+				unset( $settings['apply_children'], $settings['apply_children_courses'] );
+			}
 
 			// Allow other plugins to save their own data.
 			do_action( 'wpf_meta_box_save', $post_id, $settings );

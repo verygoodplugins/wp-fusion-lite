@@ -380,13 +380,13 @@ class WPF_Klaviyo {
 			return false;
 		}
 
-		if ( ! $body_json || ! isset( $body_json->access_token ) ) {
+		if ( empty( $body_json->access_token ) ) {
 			wp_fusion()->admin_notices->add_notice( 'Invalid response from Klaviyo during authorization.' );
 			wpf_log( 'error', 0, 'Invalid response from Klaviyo during authorization.' );
 			return false;
 		}
 
-		wp_fusion()->settings->set( 'klaviyo_refresh_token', $body_json->refresh_token );
+		wp_fusion()->settings->set( 'klaviyo_refresh_token', ! empty( $body_json->refresh_token ) ? $body_json->refresh_token : '' );
 		wp_fusion()->settings->set( 'klaviyo_token', $body_json->access_token );
 		wp_fusion()->settings->set( 'crm', $this->slug );
 
@@ -446,12 +446,12 @@ class WPF_Klaviyo {
 			return new WP_Error( 'error', 'Error refreshing access token: ' . $error_message );
 		}
 
-		if ( ! $body_json || ! isset( $body_json->access_token ) ) {
+		if ( empty( $body_json->access_token ) ) {
 			return new WP_Error( 'error', 'Invalid response from Klaviyo while refreshing access token.' );
 		}
 
 		wp_fusion()->settings->set( 'klaviyo_token', $body_json->access_token );
-		wp_fusion()->settings->set( 'klaviyo_refresh_token', $body_json->refresh_token );
+		wp_fusion()->settings->set( 'klaviyo_refresh_token', ! empty( $body_json->refresh_token ) ? $body_json->refresh_token : $refresh_token );
 
 		$this->get_params( $body_json->access_token );
 
@@ -796,6 +796,9 @@ class WPF_Klaviyo {
 		if ( ! $this->params ) {
 			$this->get_params();
 		}
+
+		// Klaviyo escapes double quotes with a backslash.
+		$email_address = rawurlencode( addcslashes( $email_address, '\\"' ) );
 
 		$request  = 'https://a.klaviyo.com/api/profiles/?filter=equals(email,"' . $email_address . '")';
 		$response = wp_remote_get( $request, $this->params );

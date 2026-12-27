@@ -178,6 +178,7 @@ class WPF_AgileCRM_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$agile_domain = isset( $_POST['agile_domain'] ) ? sanitize_text_field( wp_unslash( $_POST['agile_domain'] ) ) : false;
 		$user_email   = isset( $_POST['agile_user_email'] ) ? sanitize_email( wp_unslash( $_POST['agile_user_email'] ) ) : false;

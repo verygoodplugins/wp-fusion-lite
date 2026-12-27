@@ -354,10 +354,12 @@ class WPF_Salesforce {
 	 * otherwise allow a custom app.
 	 *
 	 * @since  3.38.20
+	 * @since  3.48.4 Added the $state parameter.
 	 *
+	 * @param  string $state Optional. A nonce that shows who started the connection.
 	 * @return string The URL.
 	 */
-	public function get_oauth_url() {
+	public function get_oauth_url( $state = '' ) {
 
 		$url       = apply_filters( 'wpf_salesforce_auth_url', 'https://login.salesforce.com/services/oauth2/token' );
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
@@ -366,6 +368,10 @@ class WPF_Salesforce {
 			'action'   => 'wpf_get_salesforce_token',
 			'redirect' => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=salesforce' ),
 		);
+
+		if ( $state ) {
+			$args['wpf_state'] = $state;
+		}
 
 		if ( 'https://login.salesforce.com/services/oauth2/token' === $url ) {
 
@@ -429,7 +435,7 @@ class WPF_Salesforce {
 				return new WP_Error( 'error', 'Error refreshing access token: ' . $body->error_description );
 			}
 
-			if ( ! isset( $body->access_token ) ) {
+			if ( empty( $body->access_token ) ) {
 				return new WP_Error( 'error', 'Unknown error refreshing access token: <pre>' . print_r( $body, true ) . '</pre>' );
 			}
 
@@ -457,10 +463,10 @@ class WPF_Salesforce {
 			$auth_url = add_query_arg( $auth_args, $this->auth_url );
 			$response = wp_remote_post( $auth_url );
 
-			$body = json_decode( wp_remote_retrieve_body( $response ) );
+			$body = WPF_CRM_Base::parse_oauth_token_response( $response, array( 'instance_url' ) );
 
-			if ( isset( $body->error ) ) {
-				return new WP_Error( $body->error, $body->error_description );
+			if ( is_wp_error( $body ) ) {
+				return $body;
 			}
 
 			wp_fusion()->settings->set( 'sf_access_token', $body->access_token );
@@ -578,6 +584,40 @@ class WPF_Salesforce {
 		return $this->params;
 	}
 
+
+	/**
+	 * Check a record ID before it goes into a query or a URL.
+	 *
+	 * Salesforce record IDs are 15 or 18 letters and numbers.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed  $id   The record ID.
+	 * @param string $code The error code. With "not_found", WP Fusion looks the contact up again by email.
+	 * @return true|WP_Error True if the ID is valid, or an error.
+	 */
+	private function check_id( $id, $code = 'not_found' ) {
+
+		if ( is_string( $id ) && preg_match( '/^[a-z0-9]{15}(?:[a-z0-9]{3})?$/iD', $id ) ) {
+			return true;
+		}
+
+		return new WP_Error( $code, 'Invalid Salesforce ID: ' . esc_html( is_scalar( $id ) ? (string) $id : gettype( $id ) ) );
+	}
+
+	/**
+	 * Escape text for a quoted string in a SOQL query, and encode it for the URL.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @link https://developer.salesforce.com/docs/atlas.en-us.soql_sosl.meta/soql_sosl/sforce_api_calls_soql_select_reservedcharacters.htm
+	 *
+	 * @param string $value The text.
+	 * @return string The escaped and encoded text.
+	 */
+	private function escape_soql( $value ) {
+		return rawurlencode( addcslashes( $value, "\\'" ) );
+	}
 
 	/**
 	 * Test the connection.
@@ -889,7 +929,7 @@ class WPF_Salesforce {
 
 		$lookup_field = apply_filters( 'wpf_salesforce_lookup_field', $lookup_field );
 
-		$email_address = rawurlencode( $email_address );
+		$email_address = $this->escape_soql( $email_address );
 
 		$query_args = array( 'q' => "SELECT Id from {$this->object_type} WHERE {$lookup_field} = '{$email_address}'" );
 
@@ -917,9 +957,14 @@ class WPF_Salesforce {
 	 * Gets all tags currently applied to the user, also update the list of available tags
 	 *
 	 * @param string $contact_id Salesforce contact ID.
-	 * @return array Tags
+	 * @return array|WP_Error Tags
 	 */
 	public function get_tags( $contact_id ) {
+
+		$valid = $this->check_id( $contact_id );
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
 
 		if ( ! $this->params ) {
 			$this->get_params();
@@ -1000,9 +1045,14 @@ class WPF_Salesforce {
 	 * Applies tags to a contact
 	 *
 	 * @access public
-	 * @return bool
+	 * @return bool|WP_Error
 	 */
 	public function apply_tags( $tags, $contact_id ) {
+
+		$valid = $this->check_id( $contact_id );
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
 
 		$params = $this->get_params();
 
@@ -1080,9 +1130,14 @@ class WPF_Salesforce {
 	 * Removes tags from a contact
 	 *
 	 * @access public
-	 * @return bool
+	 * @return bool|WP_Error
 	 */
 	public function remove_tags( $tags, $contact_id ) {
+
+		$valid = $this->check_id( $contact_id );
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
 
 		$params               = $this->get_params();
 		$sf_tag_ids_to_remove = array();
@@ -1120,7 +1175,7 @@ class WPF_Salesforce {
 
 				foreach ( $sf_tag_ids_to_remove as $tag_id ) {
 
-					$response = wp_remote_request( $this->instance_url . '/services/data/v' . $this->api_version . '/sobjects/TopicAssignment/' . $tag_id, $params );
+					$response = wp_remote_request( $this->instance_url . '/services/data/v' . $this->api_version . '/sobjects/TopicAssignment/' . rawurlencode( $tag_id ), $params );
 
 					if ( is_wp_error( $response ) ) {
 						return $response;
@@ -1173,7 +1228,7 @@ class WPF_Salesforce {
 
 				foreach ( $sf_tag_ids_to_remove as $tag_id ) {
 
-					$response = wp_remote_request( $this->instance_url . '/services/data/v' . $this->api_version . '/sobjects/ContactTag/' . $tag_id, $params );
+					$response = wp_remote_request( $this->instance_url . '/services/data/v' . $this->api_version . '/sobjects/ContactTag/' . rawurlencode( $tag_id ), $params );
 
 					if ( is_wp_error( $response ) ) {
 						return $response;
@@ -1244,9 +1299,14 @@ class WPF_Salesforce {
 	 * Update contact
 	 *
 	 * @access public
-	 * @return bool
+	 * @return bool|WP_Error
 	 */
 	public function update_contact( $contact_id, $data ) {
+
+		$valid = $this->check_id( $contact_id );
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
 
 		$params = $this->get_params();
 
@@ -1278,9 +1338,14 @@ class WPF_Salesforce {
 	 * Loads a contact and updates local user meta
 	 *
 	 * @access public
-	 * @return array User meta data that was returned
+	 * @return array|WP_Error User meta data that was returned
 	 */
 	public function load_contact( $contact_id ) {
+
+		$valid = $this->check_id( $contact_id );
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
 
 		if ( ! $this->params ) {
 			$this->get_params();
@@ -1318,7 +1383,7 @@ class WPF_Salesforce {
 	 * Gets a list of contact IDs based on tag
 	 *
 	 * @access public
-	 * @return array Contact IDs returned
+	 * @return array|WP_Error Contact IDs returned
 	 */
 	public function load_contacts( $tag = false ) {
 
@@ -1329,6 +1394,12 @@ class WPF_Salesforce {
 		$contact_ids = array();
 
 		$tag_type = wpf_get_option( 'sf_tag_type', 'Topics' );
+
+		// Topics and tags are record IDs. Picklist tags are text.
+		$valid = $tag && 'Picklist' !== $tag_type ? $this->check_id( $tag, 'error' ) : true;
+		if ( is_wp_error( $valid ) ) {
+			return $valid;
+		}
 
 		// Limited to 2000 contacts right now
 		if ( 'Topics' === $tag_type ) {
@@ -1387,7 +1458,7 @@ class WPF_Salesforce {
 			if ( ! $tag ) {
 				$query_args = array( 'q' => 'SELECT Id from Contact' );
 			} else {
-				$query_args = array( 'q' => "SELECT Id from Contact where {$tags_field} includes ('{$tag}')" );
+				$query_args = array( 'q' => "SELECT Id from Contact where {$tags_field} includes ('{$this->escape_soql( $tag )}')" );
 			}
 
 			$query_args = apply_filters( 'wpf_salesforce_query_args', $query_args, 'load_contacts', $tag );

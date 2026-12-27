@@ -56,9 +56,14 @@ class WPF_Zoho_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['location'] ) && isset( $_GET['accounts-server'] ) && isset( $_GET['crm'] ) && 'zoho' == $_GET['crm'] ) {
 
-			$location        = sanitize_text_field( wp_unslash( $_GET['location'] ) );
-			$code            = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 			$accounts_server = esc_url_raw( wp_unslash( $_GET['accounts-server'] ) );
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name, $accounts_server, $this->crm->accounts_hosts ) ) {
+				return;
+			}
+
+			$location = sanitize_key( wp_unslash( $_GET['location'] ) ); // Becomes part of a host name in edit_url.
+			$code     = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
 			if ( $location == 'eu' ) {
 				$client_secret = $this->crm->client_secret_eu;
@@ -74,18 +79,14 @@ class WPF_Zoho_Admin {
 
 			$response = wp_safe_remote_post( $accounts_server . '/oauth/v2/token?code=' . $code . '&client_id=' . $this->crm->client_id . '&grant_type=authorization_code&client_secret=' . $client_secret . '&redirect_uri=https%3A%2F%2Fwpfusionplugin.com%2Fparse-zoho-oauth.php' );
 
-			if ( is_wp_error( $response ) ) {
-				wp_fusion()->admin_notices->add_notice( 'Error requesting authorization code: ' . $response->get_error_message() );
-				wpf_log( 'error', 0, 'Error requesting authorization code: ' . $response->get_error_message() );
-				return false;
+			$body = WPF_CRM_Base::parse_oauth_token_response( $response, array( 'api_domain' ) );
+
+			if ( ! is_wp_error( $body ) && ! WPF_CRM_Base::is_allowed_url( $body->api_domain, $this->crm->api_hosts, $this->slug ) ) {
+				$body = new WP_Error( 'error', 'Unknown API domain ' . esc_html( $body->api_domain ) );
 			}
 
-			$body = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( isset( $body->error ) ) {
-				wp_fusion()->admin_notices->add_notice( 'Error requesting authorization code: ' . $body->error );
-				wpf_log( 'error', 0, 'Error requesting authorization code: ' . $body->error );
-				return false;
+			if ( is_wp_error( $body ) ) {
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $body );
 			}
 
 			wp_fusion()->settings->set( 'zoho_location', $location );
@@ -118,7 +119,7 @@ class WPF_Zoho_Admin {
 			'section' => 'setup',
 		);
 
-		$auth_url = 'https://wpfusion.com/oauth/?redirect=' . urlencode( admin_url( 'options-general.php?page=wpf-settings&crm=zoho' ) ) . '&action=wpf_get_zoho_token&client_id=' . $this->crm->client_id;
+		$auth_url = 'https://wpfusion.com/oauth/?redirect=' . urlencode( admin_url( 'options-general.php?page=wpf-settings&crm=zoho' ) ) . '&action=wpf_get_zoho_token&client_id=' . $this->crm->client_id . '&wpf_state=' . wp_create_nonce( 'wpf_oauth_' . $this->slug );
 		$auth_url = apply_filters( 'wpf_zoho_auth_url', $auth_url );
 
 		if ( empty( $options['zoho_refresh_token'] ) && ! isset( $_GET['code'] ) ) {
@@ -315,6 +316,7 @@ class WPF_Zoho_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_token  = sanitize_text_field( wp_unslash( $_POST['zoho_token'] ) );
 		$refresh_token = sanitize_text_field( wp_unslash( $_POST['zoho_refresh_token'] ) );

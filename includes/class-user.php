@@ -20,6 +20,63 @@ class WPF_User {
 	public $inserting_user = false;
 
 	/**
+	 * Submitted data that isn't in $_GET or $_POST, such as a REST API request or a saved form entry.
+	 *
+	 * @since 3.48.4
+	 * @var array[]
+	 */
+	private $request_data = array();
+
+	/**
+	 * Any one of these capabilities makes a role administrator-level.
+	 *
+	 * Someone who can edit roles can give their own role every other capability. Members and WPFront
+	 * check edit_roles and create_roles, User Role Editor checks ure_edit_roles, and PublishPress
+	 * Capabilities checks manage_capabilities. The last one is a bbPress Keymaster, who can change the
+	 * forum settings.
+	 *
+	 * @since 3.48.4
+	 * @var string[]
+	 */
+	const ADMIN_CAPABILITIES = array(
+		'manage_options',
+		'install_plugins',
+		'activate_plugins',
+		'edit_plugins',
+		'update_plugins',
+		'delete_plugins',
+		'install_themes',
+		'switch_themes',
+		'edit_themes',
+		'update_themes',
+		'delete_themes',
+		'update_core',
+		'edit_roles',
+		'create_roles',
+		'ure_edit_roles',
+		'manage_capabilities',
+		'manage_sites',
+		'create_sites',
+		'delete_sites',
+		'manage_network',
+		'manage_network_options',
+		'manage_network_plugins',
+		'manage_network_themes',
+		'manage_network_users',
+		'setup_network',
+		'upgrade_network',
+		'keep_gate',
+	);
+
+	/**
+	 * Whether the data being loaded is part of an import.
+	 *
+	 * @since 3.48.4
+	 * @var bool
+	 */
+	private $importing = false;
+
+	/**
 	 * WPF_User constructor.
 	 *
 	 * @since 1.0.0
@@ -56,6 +113,10 @@ class WPF_User {
 
 		// After-import actions.
 		add_action( 'wpf_user_imported', array( $this, 'return_password' ), 10, 2 );
+
+		// Runs after the integrations and before dynamic tagging, so a forged role can't become a tag.
+		add_filter( 'wpf_user_update', array( $this, 'filter_request_fields' ), 29, 2 );
+		add_filter( 'wpf_user_register', array( $this, 'filter_request_fields' ), 29, 2 );
 
 		// Dyanmic tagging (so so other plugins have had a chance to make their field changes).
 		add_filter( 'wpf_user_update', array( $this, 'dynamic_tagging' ), 30, 2 );
@@ -314,12 +375,17 @@ class WPF_User {
 
 		// Get posted data from the registration form.
 		if ( empty( $post_data ) && ! empty( $_POST ) ) {
-			$post_data = (array) wpf_clean( wp_unslash( $_POST ) );
+			$post_data = $this->remove_role_fields( (array) wpf_clean( wp_unslash( $_POST ) ), $user_id );
 		} elseif ( empty( $post_data ) ) {
 			$post_data = array();
 		}
 
 		$user_meta = $this->get_user_meta( $user_id );
+
+		// An empty email in the form shouldn't hide the one the account was created with.
+		if ( empty( $post_data['user_email'] ) ) {
+			unset( $post_data['user_email'] );
+		}
 
 		// Merge what's in the database with what was submitted on the form.
 		$post_data = array_merge( $user_meta, $post_data );
@@ -343,6 +409,11 @@ class WPF_User {
 		if ( null === $post_data ) {
 			return false;
 		}
+
+		// Again, in case a later filter put a role from the request back.
+		$post_data = $this->filter_request_fields( $post_data, $user_id, true );
+
+		$this->request_data = array();
 
 		if ( empty( $post_data['user_email'] ) ) {
 
@@ -537,7 +608,7 @@ class WPF_User {
 
 		if ( ! empty( $_POST ) && false === $bypass ) {
 
-			$post_data = wpf_clean( wp_unslash( $_POST ) );
+			$post_data = $this->remove_role_fields( wpf_clean( wp_unslash( $_POST ) ), $user_id );
 
 			// Maybe detect email address changes.
 
@@ -546,8 +617,10 @@ class WPF_User {
 				$post_data['previous_user_email'] = $old_user_data->user_email;
 			}
 
-			$this->push_user_meta( $user_id, $post_data );
-
+			// Without any data, push_user_meta() would send everything that's stored.
+			if ( ! empty( $post_data ) ) {
+				$this->push_user_meta( $user_id, $post_data );
+			}
 		}
 	}
 
@@ -579,7 +652,407 @@ class WPF_User {
 			unset( $user_data['meta'] );
 		}
 
-		$this->push_user_meta( $user->ID, $user_data );
+		$this->push_user_meta( $user->ID, $this->remove_role_fields( $user_data, $user->ID ) );
+	}
+
+	/**
+	 * Gets the fields that are never written to the CRM from a request.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $user_id The user ID.
+	 * @return string[] The field keys.
+	 */
+	private function get_protected_fields( $user_id ) {
+
+		global $wpdb;
+
+		$user    = get_userdata( $user_id );
+		$cap_key = $user && ! empty( $user->cap_key ) ? $user->cap_key : $wpdb->get_blog_prefix() . 'capabilities';
+		$roles   = array( 'role', 'roles', 'wp_capabilities', 'capabilities', $cap_key );
+
+		/**
+		 * Filters the fields that are never written to the CRM from a request.
+		 *
+		 * For example, remove "lists" to let visitors pick their lists on your own form. The role
+		 * and capability fields are always protected. Any submitted key that has the characters of a
+		 * field in order counts, such as um_role or profile_name for role.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param string[] $fields  The field keys.
+		 * @param int      $user_id The user ID.
+		 */
+		$fields = apply_filters( 'wpf_request_protected_fields', array( 'lists' ), $user_id );
+
+		return array_unique( array_merge( $roles, (array) $fields ) );
+	}
+
+	/**
+	 * Removes role, capability and list fields from request-supplied user data.
+	 *
+	 * Request data is attacker-controlled, so it must never write a role into the CRM.
+	 * Real role changes are synced from the stored roles by add_remove_user_role().
+	 *
+	 * The data is remembered for the next sync, since an integration can still move a nested or
+	 * prefixed field to the top level. Then filter_request_fields() removes it.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $data    The request-supplied user data.
+	 * @param int   $user_id The user ID.
+	 * @return array The data without role fields.
+	 */
+	public function remove_role_fields( $data, $user_id ) {
+
+		$this->request_data[] = $data;
+
+		return array_diff_key( $data, array_flip( $this->get_protected_fields( $user_id ) ) );
+	}
+
+	/**
+	 * Removes roles the user doesn't hold, and roles and lists copied from the request.
+	 *
+	 * Integrations copy nested and prefixed form fields to the top level in the filters, or pass
+	 * $_POST straight to push_user_meta(), so the final data is checked. Custom labels are kept.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array|null $user_meta   The data about to be sent to the CRM.
+	 * @param int        $user_id     The user ID, or 0 for a guest.
+	 * @param bool       $registering Whether to put the stored role back, as the whole record is sent.
+	 * @return array|null The data without forged fields.
+	 */
+	public function filter_request_fields( $user_meta, $user_id = 0, $registering = false ) {
+
+		if ( ! is_array( $user_meta ) ) {
+			return $user_meta; // The sync was cancelled.
+		}
+
+		$user   = get_userdata( $user_id );
+		$held   = $user ? get_user_meta( $user_id, $user->cap_key, true ) : array(); // $user->caps can be out of date here.
+		$held   = is_array( $held ) ? $held : array();
+		$names  = wp_roles()->get_names();
+		$roles  = array_intersect_key( $names, $held );
+		$stored = array();
+
+		if ( $user && ( $registering || 'wpf_user_register' === current_filter() ) ) {
+			$stored = array(
+				'role'         => reset( $user->roles ),
+				$user->cap_key => array_keys( $held ),
+			);
+		}
+
+		foreach ( $this->get_protected_fields( $user_id ) as $field ) {
+
+			$is_role = preg_match( '/^roles?$|capabilities$/', $field );
+
+			// A blank role is only right for a user without roles.
+			if ( ! array_key_exists( $field, $user_meta ) || ( empty( $user_meta[ $field ] ) && ( ! $is_role || ( $user && ! $roles ) ) ) ) {
+				continue;
+			}
+
+			// On a multisite subsite this is the main site's record, loaded from the database.
+			if ( 'wp_capabilities' === $field && get_user_meta( $user_id, $field, true ) === $user_meta[ $field ] ) {
+				continue;
+			}
+
+			// Roles the user has are fine as they are. Cleaning would empty a slug with encoded characters, like "%e4%bc%9a".
+			$plain = array_filter( (array) $user_meta[ $field ], 'is_string' );
+
+			if ( $is_role && $plain && array_values( (array) $user_meta[ $field ] ) === $plain && ! array_diff( $plain, array_map( 'strval', array_keys( $held ) ) ) ) {
+				continue;
+			}
+
+			$values = $this->get_field_values( $user_meta[ $field ] );
+			$forged = ! $values || in_array( "\xff", $values, true ); // Can't be compared, so don't trust it.
+
+			if ( ! $forged && $is_role ) {
+
+				$values = array_diff( $values, $this->get_field_values( array_keys( $held ) ) );
+
+				if ( $values ) {
+
+					// Labels count too, since set_user_meta() accepts a slug or a label.
+					$labels = $this->get_field_values( array_values( $roles ) );
+					$other  = array_diff_key( $names, $held );
+					$other  = $this->get_field_values( array_merge( array_keys( $other ), array_values( $other ) ) );
+					$forged = array_intersect( $values, array_diff( $other, $labels ) );
+					$values = array_diff( $values, array_diff( $labels, $other ) );
+				}
+			}
+
+			if ( $values && ! $forged ) {
+				$request = array( $_GET, $_POST, $this->request_data ); // phpcs:ignore WordPress.Security.NonceVerification
+				$request = $this->get_request_values( $request, $field );
+				$forged  = in_array( '\\', $request, true ) || array_intersect( $values, $request );
+			}
+
+			if ( $forged ) {
+
+				unset( $user_meta[ $field ] );
+
+				if ( ! empty( $stored[ $field ] ) ) {
+					$user_meta[ $field ] = $stored[ $field ];
+				}
+
+				wpf_log( 'notice', $user_id, 'The submitted value for <strong>' . esc_html( $field ) . '</strong> was not synced, because it can\'t be set with a form. Roles are only synced from the user\'s account, and lists from the settings.' );
+			}
+		}
+
+		return $user_meta;
+	}
+
+	/**
+	 * Gets the separate values in a field, cleaned up for comparison.
+	 *
+	 * Adds "\xff" for an item that can't be compared but that a CRM class can still turn into a
+	 * list ID: absint() reads "7\xff" as 7, and true or any nested array as 1. Adds "\\" for an item
+	 * whose clean value depends on the order of the steps: unslashing turns "\0" into a NUL byte. Adds
+	 * both for a string of more than 2,000 characters. No real role, list ID, status or date is that long.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed $value The field value.
+	 * @return string[] The lowercase values.
+	 */
+	private function get_field_values( $value ) {
+
+		$values = array();
+
+		foreach ( (array) $value as $key => $item ) {
+
+			if ( is_string( $key ) ) {
+
+				$values[] = $key;
+
+				if ( is_bool( $item ) ) {
+					continue; // Capabilities are stored as role => true.
+				}
+			}
+
+			if ( is_array( $item ) || is_object( $item ) ) {
+				$parts = $this->get_field_values( $item );
+				$text  = '';
+			} elseif ( strlen( (string) $item ) > 2000 ) {
+				$parts = array( '\\' ); // Cleaning a large value over and over can take minutes.
+				$text  = '';
+			} else {
+
+				$text   = str_replace( '\\', '', (string) $item );
+				$forms  = $text . ',' . wpf_clean( $text ) . ',' . sanitize_text_field( $text );
+				$passes = 0;
+
+				// Clean until nothing changes, since a pulled value is cleaned again.
+				do {
+					$before = strlen( $text );
+					$text   = ++$passes > 20 ? '' : sanitize_text_field( wp_strip_all_tags( htmlspecialchars_decode( wpf_clean( $text ) ) ) );
+					$after  = strlen( $text );
+				} while ( $after < $before );
+
+				// Cleaning can hide a part of a value or happen on one side only, so return every form.
+				$parts = array_map( 'trim', preg_split( '/[,;|]/', $forms . ',' . $text ) );
+
+				// A typed backslash (WordPress slashes quotes itself), control character, invalid byte, numeric entity or %40.
+				if ( $passes > 20 || ! preg_match( '/^(?:[^\\\\&%\x00-\x08\x0b\x0c\x0e-\x1f]|\\\\[\'"]|[&%](?!#|40))*+$/Du', (string) $item ) ) {
+					$parts[] = '\\';
+				}
+			}
+
+			if ( is_bool( $item ) || ( '' === $text && '' !== $item && null !== $item ) ) {
+				$parts[] = "\xff";
+			}
+
+			array_push( $values, ...$parts );
+		}
+
+		return array_map( 'strtolower', array_diff( $values, array( '' ) ) );
+	}
+
+	/**
+	 * Gets the submitted values that an integration could have copied to a field.
+	 *
+	 * Integrations strip prefixes and form IDs from keys (um_role, wpcf-role, role-123), so this
+	 * matches any key that contains the field's characters in order.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array  $request The request data.
+	 * @param string $field   The field key.
+	 * @return string[] The lowercase values.
+	 */
+	private function get_request_values( $request, $field ) {
+
+		$values  = array();
+		$pattern = '/^' . preg_replace( '/\\\\?./', '[^$0]*+$0', preg_quote( $field, '/' ) ) . '/';
+
+		foreach ( $request as $key => $item ) {
+			if ( preg_match( $pattern, $key ) ) {
+				array_push( $values, ...$this->get_field_values( $item ) );
+			} elseif ( is_array( $item ) ) {
+				array_push( $values, ...$this->get_request_values( $item, $field ) );
+			}
+		}
+
+		return $values;
+	}
+
+	/**
+	 * Determines whether a role is privileged or unknown.
+	 *
+	 * Uses WPF_API when it is loaded. The class is not shipped with WP Fusion Lite,
+	 * so a built-in check covers that case.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $role The role slug.
+	 * @return bool True if the role is privileged or unknown.
+	 */
+	private function is_privileged_role( $role ) {
+
+		if ( class_exists( 'WPF_API' ) && WPF_API::instance() ) {
+			return WPF_API::instance()->is_privileged_role( $role );
+		}
+
+		if ( in_array( strtolower( (string) $role ), array( 'administrator', 'editor', 'author', 'contributor', 'shop_manager' ), true ) ) {
+			return true;
+		}
+
+		$role_object = wp_roles()->get_role( $role );
+
+		if ( empty( $role_object ) ) {
+			return true;
+		}
+
+		$capabilities = array( 'manage_options', 'promote_users', 'edit_users', 'create_users', 'delete_users', 'install_plugins', 'activate_plugins', 'edit_plugins', 'edit_themes', 'switch_themes', 'unfiltered_html' );
+
+		foreach ( $capabilities as $capability ) {
+			if ( $role_object->has_cap( $capability ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Determines whether a role gives administrator-level access.
+	 *
+	 * These roles are never given to a user by CRM data or by a linked tag, no matter who is
+	 * logged in. Roles like editor, shop manager or instructor don't count.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $role The role slug.
+	 * @return bool True if the role is administrator-level.
+	 */
+	public function is_admin_level_role( $role ) {
+
+		$role_object = wp_roles()->get_role( $role );
+
+		if ( empty( $role_object ) ) {
+			return false; // It can't be assigned.
+		}
+
+		$manage_users = array( 'promote_users', 'edit_users', 'create_users', 'delete_users' );
+		$capabilities = array_filter( (array) $role_object->capabilities );
+
+		if ( 'administrator' === $role || array_intersect_key( $capabilities, array_flip( self::ADMIN_CAPABILITIES ) ) ) {
+			return true;
+		}
+
+		$is_admin_level = (bool) array_intersect_key( $capabilities, array_flip( $manage_users ) );
+		$lifterlms      = array( 'LLMS_User_Permissions', 'get_editable_roles' );
+
+		// LifterLMS instructors and LMS managers can only edit their assistants and other LMS users.
+		if ( is_callable( $lifterlms ) && isset( call_user_func( $lifterlms )[ $role ] ) ) {
+			$is_admin_level = false;
+		}
+
+		/**
+		 * Filters whether a role gives administrator-level access.
+		 *
+		 * By default that's a role that can manage users. Return false if another plugin limits which
+		 * users the role can manage. This doesn't run for roles with one of the ADMIN_CAPABILITIES.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param bool   $is_admin_level Whether the role is administrator-level.
+		 * @param string $role           The role slug.
+		 */
+		return (bool) apply_filters( 'wpf_admin_level_role', $is_admin_level, $role );
+	}
+
+	/**
+	 * Determines whether a role must not be given to a user by its linked tag.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $role    The role slug.
+	 * @param int    $user_id The user ID.
+	 * @return bool True if the role is administrator-level.
+	 */
+	public function is_linked_role_blocked( $role, $user_id ) {
+
+		if ( ! $this->is_admin_level_role( $role ) ) {
+			return false;
+		}
+
+		wpf_log( 'notice', $user_id, 'The role <strong>' . esc_html( $role ) . '</strong> was not added by its linked tag, because it has administrator-level access. It can only be assigned in WordPress.' );
+
+		return true;
+	}
+
+	/**
+	 * Determines whether a key holds the roles a user has on a site in the network.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $key The user meta key.
+	 * @return bool True for keys like wp_capabilities and wp_2_capabilities.
+	 */
+	private function is_capabilities_key( $key ) {
+
+		global $wpdb;
+
+		return (bool) preg_match( '/^' . preg_quote( $wpdb->base_prefix, '/' ) . '(\d+_)?capabilities$/i', $key );
+	}
+
+	/**
+	 * Determines whether a role pulled from the CRM must not be applied.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $role The role slug.
+	 * @return bool True if the role is privileged and the pull isn't trusted.
+	 */
+	private function is_pulled_role_blocked( $role ) {
+
+		if ( $this->is_admin_level_role( $role ) ) {
+			return true;
+		}
+
+		if ( ! $this->is_privileged_role( $role ) ) {
+			return false;
+		}
+
+		if ( doing_wpf_webhook() || ! empty( $GLOBALS['wpf_webhook_safe_import'] ) ) {
+			return true;
+		}
+
+		/**
+		 * Filters whether a privileged role can be applied from a CRM pull.
+		 *
+		 * By default only users who can promote users trigger such a pull, and a role stored on an
+		 * imported contact isn't used. Administrator-level roles are never applied.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param bool   $allowed   Whether the role can be applied.
+		 * @param string $role      The role slug.
+		 * @param bool   $importing Whether the contact is being imported as a user.
+		 */
+		return ! apply_filters( 'wpf_allow_privileged_role_pull', ! $this->importing && current_user_can( 'promote_users' ), $role, $this->importing );
 	}
 
 	/**
@@ -956,6 +1429,69 @@ class WPF_User {
 	}
 
 	/**
+	 * Determines whether an account belongs to staff, like an administrator, editor or shop manager.
+	 *
+	 * Changing the email address or password is enough to take over an account, so for these
+	 * accounts they are never loaded from the CRM. Authors and contributors don't count as
+	 * staff, since community sites give those roles to their members.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int|WP_User $user_id The user ID, or the user object.
+	 * @return bool True if the account is protected.
+	 */
+	public function is_protected_account( $user_id ) {
+
+		$user = $user_id instanceof WP_User ? $user_id : get_userdata( $user_id );
+
+		if ( ! $user || ! $user->exists() ) {
+			return false;
+		}
+
+		$accounts = array( $user );
+
+		// In a multisite network each site has its own roles, but they share one email address and password.
+		if ( is_multisite() ) {
+			foreach ( array_keys( get_blogs_of_user( $user->ID, true ) ) as $site_id ) {
+				$accounts[] = new WP_User( $user->ID, '', $site_id );
+			}
+		}
+
+		$protected    = false;
+		$capabilities = array_unique( array_merge( array( 'manage_options' ), self::ADMIN_CAPABILITIES, array( 'promote_users', 'edit_users', 'create_users', 'delete_users', 'edit_theme_options', 'manage_woocommerce', 'edit_others_posts' ) ) );
+
+		foreach ( $accounts as $account ) {
+			foreach ( $capabilities as $capability ) {
+
+				// has_cap() includes capabilities that are granted dynamically, like WooCommerce does for shop
+				// managers, but leaves out any that are switched off, like edit_plugins when file editing is disabled.
+				if ( empty( $account->allcaps[ $capability ] ) && ! $account->has_cap( $capability ) ) {
+					continue;
+				}
+
+				if ( 'manage_options' === $capability ) {
+					return true; // Administrators can't be opted out below.
+				}
+
+				$protected = true;
+				break;
+			}
+		}
+
+		/**
+		 * Filters whether the CRM is prevented from changing an account's email address and password.
+		 *
+		 * This doesn't run for administrators, they are always protected.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param bool $protected Whether the account is protected.
+		 * @param int  $user_id   The user ID.
+		 */
+		return (bool) apply_filters( 'wpf_protected_account', $protected, $user->ID );
+	}
+
+	/**
 	 * Sets user meta data.
 	 *
 	 * @since 1.0.0
@@ -992,13 +1528,18 @@ class WPF_User {
 		remove_action( 'updated_user_meta', array( $this, 'push_user_meta_single' ) );
 		remove_action( 'added_user_meta', array( $this, 'push_user_meta_single' ) );
 
-		// Save all of it to usermeta table if doing auto login
-		if ( doing_wpf_auto_login() ) {
+		// Save all of it to usermeta table if we're writing to the temporary auto-login user.
+		if ( doing_wpf_auto_login() && wp_fusion()->auto_login->is_session_user( $user_id ) ) {
 
 			foreach ( $user_meta as $key => $value ) {
 
-				update_user_meta( $user_id, $key, $value );
+				if ( 'user_pass' === $key ) {
+					continue; // temporary users can't log in, so never store a password.
+				}
 
+				if ( ! $this->is_capabilities_key( $key ) ) {
+					update_user_meta( $user_id, $key, $value );
+				}
 			}
 		} else {
 
@@ -1019,13 +1560,18 @@ class WPF_User {
 					continue;
 				}
 
-				// Don't reset passwords for admins or if we're in the middle of logging in
-				if ( $key == 'user_pass' && ! empty( $value ) && ! user_can( $user_id, 'manage_options' ) && ! doing_action( 'wp_login' ) ) {
+				if ( 'user_pass' === $key ) { // Never falls through to update_user_meta(), that would save it in plain text.
 
-					// Only update pass if it's changed
-					if ( wp_check_password( $value, $user->data->user_pass, $user_id ) == false ) {
+					// Only update the password if it's changed, and we're not in the middle of logging in.
+					if ( ! empty( $value ) && is_scalar( $value ) && ! doing_action( 'wp_login' ) && ! wp_check_password( $value, $user->data->user_pass, $user_id ) ) {
 
-						wpf_log( 'notice', $user_id, 'User password set to <strong>' . $value . '</strong>' );
+						// $user has the roles from before this sync, so a role change in the same data can't unlock the account.
+						if ( $this->is_protected_account( $user ) ) {
+							wpf_log( 'notice', $user_id, 'The password loaded from the CRM was ignored, because this is a staff account. It can only be changed in WordPress.' );
+							continue;
+						}
+
+						wpf_log( 'notice', $user_id, 'User password updated from the CRM.' );
 
 						// Don't send it back again
 						remove_action( 'password_reset', array( $this, 'password_reset' ), 10, 2 );
@@ -1050,9 +1596,12 @@ class WPF_User {
 						)
 					);
 
-				} elseif ( $key == 'user_email' && strtolower( $value ) != strtolower( $user->user_email ) && ! user_can( $user_id, 'manage_options' ) && ! doing_action( 'wp_login' ) ) {
+				} elseif ( 'user_email' === $key && strtolower( $value ) !== strtolower( $user->user_email ) && $this->is_protected_account( $user ) ) {
 
-					// Don't change admin user email addresses, for security reasons
+					wpf_log( 'notice', $user_id, 'The email address loaded from the CRM was ignored, because this is a staff account. It can only be changed in WordPress.' );
+					continue;
+
+				} elseif ( $key == 'user_email' && strtolower( $value ) != strtolower( $user->user_email ) && ! doing_action( 'wp_login' ) ) {
 
 					wp_update_user(
 						array(
@@ -1091,12 +1640,8 @@ class WPF_User {
 						$value = $slug;
 					}
 
-					// Never apply a privileged role from a webhook-driven CRM pull.
-					if ( ( doing_wpf_webhook() || ! empty( $GLOBALS['wpf_webhook_safe_import'] ) )
-						&& class_exists( 'WPF_API' )
-						&& WPF_API::instance()
-						&& WPF_API::instance()->is_privileged_role( $value )
-					) {
+					// Never apply a privileged role from a CRM pull the current user can't be trusted with.
+					if ( wp_roles()->is_role( $value ) && ! in_array( $value, (array) $user->roles, true ) && $this->is_pulled_role_blocked( $value ) ) {
 						wpf_log(
 							'notice',
 							$user_id,
@@ -1121,7 +1666,7 @@ class WPF_User {
 
 					} elseif ( ! wp_roles()->is_role( $value ) ) {
 
-						wpf_log( 'notice', $user_id, 'Role <strong>' . $value . '</strong> was loaded, but it is not a valid user role for this site.' );
+						wpf_log( 'notice', $user_id, 'Role <strong>' . esc_html( $value ) . '</strong> was loaded, but it is not a valid user role for this site.' );
 
 					}
 				} elseif ( $key === $user->cap_key ) {
@@ -1147,6 +1692,11 @@ class WPF_User {
 								continue;
 							}
 
+							if ( ! in_array( $role, (array) $user->roles, true ) && $this->is_pulled_role_blocked( $role ) ) {
+								wpf_log( 'notice', $user_id, 'CRM role <strong>' . esc_html( $role ) . '</strong> was ignored because it is privileged.', array( 'source' => 'api' ) );
+								continue;
+							}
+
 							$capabilities[ $role ] = true;
 
 						}
@@ -1161,6 +1711,10 @@ class WPF_User {
 							}
 						}
 					}
+				} elseif ( $this->is_capabilities_key( $key ) ) {
+
+					continue; // Never overwrite the user's roles on another site in the network.
+
 				} else {
 
 					update_user_meta( $user_id, $key, $value );
@@ -1290,7 +1844,7 @@ class WPF_User {
 
 				if ( ! isset( $available_tags[ $tag ] ) ) {
 
-					if ( in_array( 'add_tags', wp_fusion()->crm->supports ) ) {
+					if ( in_array( 'add_tags', wp_fusion()->crm->supports ) && wpf_is_safe_tag_name( $tag ) ) {
 						$available_tags[ $tag ] = $tag;
 					}
 
@@ -1496,7 +2050,8 @@ class WPF_User {
 
 			foreach ( $tags as $tag ) {
 
-				if ( ! isset( $available_tags[ $tag ] ) ) {
+				// Names that could become HTML are applied, but not added to the tag list.
+				if ( ! isset( $available_tags[ $tag ] ) && wpf_is_safe_tag_name( $tag ) ) {
 
 					$available_tags[ $tag ] = $tag;
 					wp_fusion()->settings->set( 'available_tags', $available_tags );
@@ -1665,7 +2220,10 @@ class WPF_User {
 
 		if ( wpf_get_option( 'return_password' ) && ! empty( $password_field ) ) {
 
-			wpf_log( 'info', $user_id, 'Returning generated password <strong>' . $user_meta['user_pass'] . '</strong> to ' . wp_fusion()->crm->name );
+			// It's sent under a CRM field ID, so the logger can't tell that it's a password.
+			WPF_Log_Masker::add_secret( $user_meta['user_pass'] );
+
+			wpf_log( 'info', $user_id, 'Returning generated password to ' . wp_fusion()->crm->name );
 
 			$contact_id = $this->get_contact_id( $user_id );
 			$result     = wp_fusion()->crm->update_contact( $contact_id, array( $password_field => $user_meta['user_pass'] ), false );
@@ -1906,6 +2464,10 @@ class WPF_User {
 			// If the query was bypassed.
 			return $user_id;
 
+		}
+
+		if ( empty( $contact_id ) ) {
+			return false; // This would match users who have an empty contact ID saved.
 		}
 
 		// Use $wpdb rather than WP_User_Query to avoid expensive JOINs on
@@ -2192,6 +2754,9 @@ class WPF_User {
 		}
 
 		$user_meta = apply_filters( 'wpf_user_update', $user_meta, $user_id );
+		$user_meta = $this->filter_request_fields( $user_meta, $user_id );
+
+		$this->request_data = array();
 
 		// Allows for cancelling via filter.
 
@@ -2235,12 +2800,23 @@ class WPF_User {
 	 */
 	public function import_user( $contact_id, $send_notification = false, $role = false ) {
 
+		if ( 'administrator' === $role ) {
+
+			// Not allowed for existing users either.
+			$role = false;
+			wpf_log( 'notice', 0, 'For security reasons you cannot import a contact as an administrator.' );
+
+		}
+
 		// First see if user already exists.
 		$user_id = wpf_get_user_id( $contact_id );
 
 		if ( $user_id ) {
 
+			$this->importing = true;
 			$this->pull_user_meta( $user_id );
+			$this->importing = false;
+
 			$this->get_tags( $user_id, true, false );
 
 			// Maybe change role (but not for admins / privileged accounts).
@@ -2320,7 +2896,11 @@ class WPF_User {
 			$user_meta = apply_filters( 'wpf_pulled_user_meta', $user_meta, $user->ID );
 
 			update_user_meta( $user->ID, WPF_CONTACT_ID_META_KEY, $contact_id );
+
+			$this->importing = true;
 			$this->set_user_meta( $user->ID, $user_meta );
+			$this->importing = false;
+
 			$this->get_tags( $user->ID, true, false );
 
 			// Maybe change role (but not for admins / privileged accounts).
@@ -2396,6 +2976,16 @@ class WPF_User {
 			$user_meta['role'] = $user_meta['role'][0]; // fix roles loaded as arrays.
 		}
 
+		// A privileged role on the contact isn't trusted, so use the role from the import tool, or the default.
+		$this->importing = true;
+
+		if ( ! empty( $user_meta['role'] ) && wp_roles()->is_role( $user_meta['role'] ) && $this->is_pulled_role_blocked( $user_meta['role'] ) ) {
+			wpf_log( 'notice', 0, 'The role <strong>' . esc_html( $user_meta['role'] ) . '</strong> on contact #' . $contact_id . ' was ignored because it is privileged. The role selected for the import or the default role will be used instead.' );
+			unset( $user_meta['role'] );
+		}
+
+		$this->importing = false;
+
 		if ( empty( $user_meta['role'] ) && ! empty( $role ) ) {
 			$user_meta['role'] = $role; // if it was set in the URL or import tool params.
 		}
@@ -2452,9 +3042,7 @@ class WPF_User {
 
 		// We don't want to set a user ID here.
 
-		if ( isset( $user_meta['user_id'] ) ) {
-			unset( $user_meta['user_id'] );
-		}
+		unset( $user_meta['user_id'], $user_meta['ID'] ); // With an ID, wp_insert_user() updates that user.
 
 		// We don't want to set user_registered either.
 
@@ -2486,7 +3074,9 @@ class WPF_User {
 		}
 
 		// Save any custom fields (wp insert user ignores them).
+		$this->importing = true;
 		$this->set_user_meta( $user_id, $user_meta );
+		$this->importing = false;
 
 		// Get tags.
 		$this->get_tags( $user_id, true, false );

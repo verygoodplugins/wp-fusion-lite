@@ -169,6 +169,11 @@ const BatchProcessing = ( ( $ ) => {
 				button.html( 'Background Task Created' );
 			}
 			getBatchStatus( $( response.data ).length, action.title );
+		} ).fail( ( { responseJSON } ) => {
+			if ( responseJSON && responseJSON.data ) {
+				// eslint-disable-next-line no-alert
+				alert( responseJSON.data );
+			}
 		} );
 	};
 
@@ -339,11 +344,18 @@ jQuery( document ).ready( ( $ ) => {
 
 		const $label = $skipProcessedContainer.find( 'label' );
 		const $tooltip = $skipProcessedContainer.find( 'i' );
-		const optionTitle = $( this ).attr( 'data-title' ).toLowerCase();
-		$label.html( $label.html().replace( '[placeholder]', optionTitle ) );
+		// The label and the tooltip are both set as HTML.
+		const optionTitle = $( '<div>' )
+			.text( $( this ).attr( 'data-title' ).toLowerCase() )
+			.html();
+		$label.html(
+			$label.html().replace( '[placeholder]', () => optionTitle )
+		);
 		$tooltip.attr(
 			'data-tip',
-			$tooltip.attr( 'data-tip' ).replace( '[placeholder]', optionTitle )
+			$tooltip
+				.attr( 'data-tip' )
+				.replace( '[placeholder]', () => optionTitle )
 		);
 
 		$tooltip.tipTip( {

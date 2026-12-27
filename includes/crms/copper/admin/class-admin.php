@@ -296,6 +296,7 @@ class WPF_Copper_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_key = isset( $_POST['copper_key'] ) ? sanitize_text_field( wp_unslash( $_POST['copper_key'] ) ) : false;
 		$user_email = isset( $_POST['copper_user_email'] ) ? sanitize_email( wp_unslash( $_POST['copper_user_email'] ) ) : false;

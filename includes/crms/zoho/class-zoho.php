@@ -57,6 +57,23 @@ class WPF_Zoho {
 	public $edit_url = '';
 
 	/**
+	 * Zoho's accounts servers, one for each data center.
+	 *
+	 * @since 3.48.4
+	 * @link https://accounts.zoho.com/oauth/serverinfo
+	 * @var array
+	 */
+	public $accounts_hosts = array( 'accounts.zoho.com', 'accounts.zoho.eu', 'accounts.zoho.in', 'accounts.zoho.com.au', 'accounts.zoho.jp', 'accounts.zoho.com.cn', 'accounts.zohocloud.ca', 'accounts.zoho.sa', 'accounts.zoho.uk', 'accounts.zoho.ae', 'accounts.zoho.sg', 'accounts.zohohq.in' );
+
+	/**
+	 * Zoho's API servers. The subdomain is www, sandbox or developer.
+	 *
+	 * @since 3.48.4
+	 * @var array
+	 */
+	public $api_hosts = array( '.zohoapis.com', '.zohoapis.eu', '.zohoapis.in', '.zohoapis.com.au', '.zohoapis.jp', '.zohoapis.com.cn', '.zohoapis.ca', '.zohoapis.sa', '.zohoapis.uk', '.zohoapis.ae', '.zohoapis.sg', 'api.zoho.com', 'api.zoho.eu', 'api.zohohq.in' );
+
+	/**
 	 * Get things started
 	 *
 	 * @access  public
@@ -193,7 +210,7 @@ class WPF_Zoho {
 			$access_token = wpf_get_option( 'zoho_token' );
 		}
 
-		$this->api_domain = wpf_get_option( 'zoho_api_domain' );
+		$this->api_domain = WPF_CRM_Base::check_saved_url( wpf_get_option( 'zoho_api_domain' ), $this->api_hosts, $this->slug, $this->name );
 
 		$this->params = array(
 			'timeout'     => 20,
@@ -249,7 +266,7 @@ class WPF_Zoho {
 
 		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
 
-		if ( ! isset( $body_json->access_token ) ) {
+		if ( empty( $body_json->access_token ) ) {
 			return new WP_Error( 'error', 'Unable to refresh access token.' );
 		}
 
@@ -568,7 +585,8 @@ class WPF_Zoho {
 	 */
 	public function get_contact_id( $email_address ) {
 
-		$request  = $this->api_domain . '/crm/v8/' . $this->object_type . '/search?criteria=(Email:equals:' . rawurlencode( $email_address ) . ')';
+		// Zoho escapes parentheses, commas and backslashes with a backslash.
+		$request  = $this->api_domain . '/crm/v8/' . $this->object_type . '/search?criteria=(Email:equals:' . rawurlencode( addcslashes( $email_address, '\\(),' ) ) . ')';
 		$response = wp_remote_get( $request, $this->params );
 
 		if ( is_wp_error( $response ) ) {

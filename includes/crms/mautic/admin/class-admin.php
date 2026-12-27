@@ -52,8 +52,16 @@ class WPF_Mautic_Admin {
 	 */
 	public function save_client_credentials() {
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
+
+		$url = isset( $_POST['url'] ) ? esc_url_raw( sanitize_text_field( wp_unslash( $_POST['url'] ) ), array( 'http', 'https' ) ) : '';
+
+		if ( empty( $url ) ) {
+			wp_send_json_error( __( 'Please enter a valid Mautic URL.', 'wp-fusion-lite' ) );
+		}
+
 		$options                         = array();
-		$options['mautic_url']           = sanitize_text_field( $_POST['url'] );
+		$options['mautic_url']           = $url;
 		$options['mautic_client_id']     = sanitize_text_field( $_POST['client_id'] );
 		$options['mautic_client_secret'] = sanitize_text_field( $_POST['client_secret'] );
 
@@ -69,6 +77,10 @@ class WPF_Mautic_Admin {
 	public function maybe_oauth_complete() {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && $_GET['crm'] === $this->slug ) {
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
 
 			$code      = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 			$admin_url = str_replace( 'http://', 'https://', get_admin_url() );
@@ -91,12 +103,11 @@ class WPF_Mautic_Admin {
 			);
 			$url      = trailingslashit( wpf_get_option( 'mautic_url' ) ) . 'oauth/v2/token';
 			$response = wp_safe_remote_post( $url, $params );
+			$response = WPF_CRM_Base::parse_oauth_token_response( $response );
 
 			if ( is_wp_error( $response ) ) {
-				return false;
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 			}
-
-			$response = json_decode( wp_remote_retrieve_body( $response ) );
 
 			wp_fusion()->settings->set( "{$this->slug}_refresh_token", $response->refresh_token );
 			wp_fusion()->settings->set( "{$this->slug}_token", $response->access_token );
@@ -243,7 +254,7 @@ class WPF_Mautic_Admin {
 			'grant_type'    => 'authorization_code',
 			'redirect_uri'  => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=mautic' ),
 			'response_type' => 'code',
-			'state'         => 'wpf_mautic',
+			'state'         => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, trailingslashit( $url ) . 'oauth/v2/authorize' ) );
@@ -344,6 +355,7 @@ class WPF_Mautic_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$mautic_url = esc_url_raw( trim( wp_unslash( $_POST['mautic_url'] ) ) );
 

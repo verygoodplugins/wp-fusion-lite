@@ -95,16 +95,21 @@ class WPF_SendinBlue {
 	/**
 	 * Formats POST data received from HTTP Posts into standard format
 	 *
-	 * @access public
+	 * @since 3.48.4 Added the $payload parameter.
+	 *
+	 * @param array       $post_data The webhook data.
+	 * @param object|null $payload   The decoded payload, or null to read it from the request.
 	 * @return array
 	 */
-	public function format_post_data( $post_data ) {
+	public function format_post_data( $post_data, $payload = null ) {
 
 		if ( isset( $post_data['contact_id'] ) ) {
 			return $post_data;
 		}
 
-		$payload = json_decode( file_get_contents( 'php://input' ) );
+		if ( ! is_object( $payload ) ) {
+			$payload = json_decode( file_get_contents( 'php://input' ) );
+		}
 
 		if ( isset( $payload->properties ) ) {
 
@@ -117,38 +122,71 @@ class WPF_SendinBlue {
 			$email = sanitize_email( $payload->email );
 			$user  = get_user_by( 'email', $email );
 
-			if ( $user ) {
+			if ( $user && ! empty( $payload->content[0]->updated_email ) ) {
+				$post_data['contact_id'] = $this->update_user_email( $user, sanitize_email( $payload->content[0]->updated_email ) );
+			} elseif ( $user ) {
 				$post_data['contact_id'] = wpf_get_contact_id( $user->ID, true );
 			} else {
 				$post_data['contact_id'] = $this->get_contact_id( $email );
 			}
-
-			// Handle email changes.
-
-			if ( ! empty( $payload->content[0]->updated_email ) ) {
-
-				$updated_email = sanitize_email( $payload->content[0]->updated_email );
-
-				$user = get_user_by( 'email', $email );
-
-				if ( ! empty( $user ) ) {
-
-					$userdata = array(
-						'ID'         => $user->ID,
-						'user_email' => $updated_email,
-					);
-
-					wp_update_user( $userdata );
-
-					update_user_meta( $user->ID, 'sendinblue_contact_id', $updated_email );
-
-					$post_data['contact_id'] = wpf_get_contact_id( $user->ID );
-
-				}
-			}
 		}
 
 		return $post_data;
+	}
+
+	/**
+	 * Updates a user's email address after it was changed in Brevo.
+	 *
+	 * The payload can't be trusted, whoever controls the address controls the
+	 * account. So the new address has to belong to the user's own contact, and
+	 * privileged accounts are never changed.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param WP_User $user          The user.
+	 * @param string  $updated_email The new address from the payload.
+	 * @return int|bool The contact ID, or false if it isn't known.
+	 */
+	private function update_user_email( $user, $updated_email ) {
+
+		$contact_id = get_user_meta( $user->ID, WPF_CONTACT_ID_META_KEY, true );
+
+		if ( is_email( $contact_id ) ) {
+
+			// Before 3.48.4 the new address was saved instead of the contact ID.
+			$contact_id = $this->get_contact_id( $contact_id );
+
+			if ( $contact_id && ! is_wp_error( $contact_id ) ) {
+				update_user_meta( $user->ID, WPF_CONTACT_ID_META_KEY, $contact_id );
+			}
+		}
+
+		$contact_id = is_numeric( $contact_id ) ? absint( $contact_id ) : false;
+		$api        = class_exists( 'WPF_API' ) ? WPF_API::instance() : null; // not in WP Fusion Lite.
+
+		if ( wp_fusion()->user->is_protected_account( $user ) || ( $api && $api->user_has_privileged_capabilities( $user->ID ) ) ) {
+			$error = 'the account has administrative permissions';
+		} elseif ( ! is_email( $updated_email ) ) {
+			$error = 'the new address is not valid';
+		} elseif ( ! $contact_id || $this->get_contact_id( $updated_email ) !== $contact_id ) {
+			$error = 'the new address could not be confirmed as belonging to the user\'s contact in Brevo';
+		} else {
+
+			$result = wp_update_user(
+				array(
+					'ID'         => $user->ID,
+					'user_email' => $updated_email,
+				)
+			);
+
+			$error = is_wp_error( $result ) ? $result->get_error_message() : false;
+		}
+
+		if ( $error ) {
+			wpf_log( 'notice', $user->ID, 'An email address change from Brevo was ignored: ' . $error . '.', array( 'source' => 'api' ) );
+		}
+
+		return $contact_id;
 	}
 
 	/**
@@ -598,7 +636,7 @@ class WPF_SendinBlue {
 	 * @since 3.16.0
 	 *
 	 * @param string $email_address Email address.
-	 * @return int Contact ID.
+	 * @return int|false|WP_Error The contact ID, false if not found, or the error.
 	 */
 	public function get_contact_id( $email_address ) {
 

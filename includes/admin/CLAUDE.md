@@ -24,6 +24,7 @@ admin/
 │   └── class-background-process.php # WP Background Processing library
 ├── logging/
 │   ├── class-log-handler.php       # Log storage + retrieval
+│   ├── class-log-masker.php        # Hides passwords and keys, runs on every entry
 │   └── class-log-table-list.php    # Admin log viewer (WP_List_Table)
 ├── gutenberg/
 │   └── class-gutenberg.php         # Block editor integration
@@ -152,6 +153,8 @@ wp_fusion()->batch->quick_add( 'action_name', $args, $start = true );
 // Initialize a batch with an array of items.
 wp_fusion()->batch->batch_init( $hook, $args );
 ```
+
+`batch_init()` never reads the request. The `wpf_batch_init` AJAX action does, and it only starts operations that are registered as shown below. Users without `manage_options` can only run the bulk actions on the Users and Gravity Forms Entries screens, on records they can edit. Use the `wpf_batch_permitted_object_ids` filter to allow more.
 
 ### Adding Custom Batch Operations
 

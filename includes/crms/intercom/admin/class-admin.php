@@ -176,6 +176,7 @@ class WPF_Intercom_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_key = sanitize_text_field( wp_unslash( $_POST['intercom_key'] ) );
 

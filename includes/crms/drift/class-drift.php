@@ -131,18 +131,14 @@ class WPF_Drift {
 
 		$response = wp_safe_remote_post( 'https://driftapi.com/oauth2/token', $params );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
-		}
+		$body_json = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
-
-		if ( isset( $body_json->error ) ) {
-			return new WP_Error( 'error', $body_json->error->message );
+		if ( is_wp_error( $body_json ) ) {
+			return $body_json;
 		}
 
 		wp_fusion()->settings->set( 'drift_token', $body_json->access_token );
-		wp_fusion()->settings->set( 'drift_refresh_token', $body_json->refresh_token );
+		wp_fusion()->settings->set( 'drift_refresh_token', $body_json->refresh_token ? $body_json->refresh_token : $refresh_token );
 
 		return $body_json->access_token;
 	}

@@ -162,6 +162,7 @@ class WPF_Ortto_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$region  = isset( $_POST['ortto_region'] ) ? sanitize_text_field( wp_unslash( $_POST['ortto_region'] ) ) : false;
 		$api_key = isset( $_POST['ortto_api_key'] ) ? sanitize_text_field( wp_unslash( $_POST['ortto_api_key'] ) ) : false;

@@ -124,6 +124,7 @@ class WPF_Sendlane_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$api_token = sanitize_text_field( wp_unslash( $_POST['sendlane_token'] ) );
 

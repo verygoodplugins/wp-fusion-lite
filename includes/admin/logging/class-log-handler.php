@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/class-log-masker.php';
+
 /**
  * Handles log entries by writing to database.
  *
@@ -73,7 +75,7 @@ class WPF_Log_Handler {
 	public $user_id = 0;
 
 	/**
-	 * Last HTTP API error.
+	 * Last HTTP API call, as it was sent and received. Has to be masked before it's used anywhere.
 	 *
 	 * @since 3.44.23
 	 * @var array
@@ -128,6 +130,9 @@ class WPF_Log_Handler {
 		add_action( 'admin_init', array( $this, 'export_logs' ) );
 		add_action( 'admin_init', array( $this, 'flush_logs' ) );
 		add_action( 'admin_init', array( $this, 'delete_logs' ) );
+
+		// Clean up entries from before passwords and keys were hidden.
+		add_action( 'wpf_mask_old_logs', array( $this, 'mask_old_entries' ) );
 
 		// Error handling.
 		add_action( 'shutdown', array( $this, 'shutdown' ) );
@@ -222,16 +227,54 @@ class WPF_Log_Handler {
 			return;
 		}
 
-		$message  = '<ul>';
-		$message .= '<li><strong>Request URI:</strong> ' . sanitize_text_field( $url ) . '</li>';
-
-		if ( ! is_wp_error( $response ) ) {
+		if ( is_wp_error( $response ) ) {
+			$response = $response->get_error_message();
+		} else {
 			unset( $response['http_response'] ); // This is redundant, we don't need to log it.
 
 			if ( isset( $parsed_args['duration'] ) ) {
 				$response['duration'] = microtime( true ) - $parsed_args['duration']; // Calcluate the duration.
-				$message             .= '<li><strong>Duration:</strong> ' . round( $response['duration'], 2 ) . ' seconds</li>';
 			}
+		}
+
+		// This is masked when it's logged. By then we also know the password of a contact that was just loaded.
+		$this->error_last = array(
+			'url'      => $url,
+			'args'     => $parsed_args,
+			'response' => $response,
+			'crm'      => self::get_crm_id(),
+		);
+
+		// Remember the credentials, they can be replaced before an error is logged.
+		WPF_Log_Masker::mask( '' );
+
+		if ( wpf_get_option( 'logging_http_api' ) ) {
+			$this->handle( 'http', $this->user_id, self::get_http_message( WPF_Log_Masker::mask( $this->error_last ) ) );
+		}
+	}
+
+	/**
+	 * Describes an API call.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $call The masked call, from the error_last property.
+	 * @return string The log message.
+	 */
+	private static function get_http_message( $call ) {
+
+		if ( ! isset( $call['url'] ) ) {
+			return WPF_Log_Masker::UNCHECKED;
+		}
+
+		$parsed_args = $call['args'];
+		$response    = is_array( $call['response'] ) ? $call['response'] : new WP_Error( 'error', $call['response'] );
+
+		$message  = '<ul>';
+		$message .= '<li><strong>Request URI:</strong> ' . sanitize_text_field( $call['url'] ) . '</li>';
+
+		if ( isset( $call['response']['duration'] ) ) {
+			$message .= '<li><strong>Duration:</strong> ' . round( $call['response']['duration'], 2 ) . ' seconds</li>';
 		}
 
 		if ( ! is_array( $parsed_args['body'] ) && ! empty( $parsed_args['body'] ) ) {
@@ -258,17 +301,28 @@ class WPF_Log_Handler {
 			$message .= '<li><strong>Response:</strong><br /><pre>' . $response->get_error_message() . '</pre></li>';
 		}
 
-		$message .= '</ul>';
+		return $message . '</ul>';
+	}
 
-		$this->error_last = array(
-			'message' => $message,
-			'url'     => $url,
-			'args'    => $parsed_args,
-		);
+	/**
+	 * Identifies the CRM account we're connected to.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return string The CRM and a hash of its address, or an empty string during setup.
+	 */
+	private static function get_crm_id() {
 
-		if ( wpf_get_option( 'logging_http_api' ) ) {
-			$this->handle( 'http', $this->user_id, $message );
+		if ( ! wpf_get_option( 'connection_configured' ) || empty( wp_fusion()->crm->slug ) ) {
+			return '';
 		}
+
+		$settings = (array) wp_fusion()->settings->options;
+		$address  = array_intersect_key( $settings, array_flip( preg_grep( '/(?:url|domain|region|slug|account|account_id|location_id)$/', array_keys( $settings ) ) ) );
+
+		ksort( $address );
+
+		return wp_fusion()->crm->slug . ' ' . md5( wp_json_encode( $address ) );
 	}
 
 	/**
@@ -486,6 +540,226 @@ class WPF_Log_Handler {
 	}
 
 	/**
+	 * Starts hiding the passwords and keys in the entries that are already in the log.
+	 *
+	 * There can be thousands of them, so it's done in the background.
+	 *
+	 * @since 3.48.4
+	 */
+	public static function schedule_old_entries_cleanup() {
+
+		global $wpdb;
+
+		if ( ! wpf_get_option( 'enable_logging' ) ) {
+			return; // There's no table.
+		}
+
+		$last_id = (int) $wpdb->get_var( "SELECT MAX(log_id) FROM {$wpdb->prefix}wpf_logging" );
+
+		if ( $last_id ) {
+			update_option( 'wpf_mask_old_logs', array( 0, $last_id ), false );
+			wp_schedule_single_event( time(), 'wpf_mask_old_logs' );
+		}
+	}
+
+	/**
+	 * Hides the passwords and keys in older entries, for up to ten seconds at a time.
+	 *
+	 * @since 3.48.4
+	 */
+	public function mask_old_entries() {
+
+		global $wpdb;
+
+		$progress = get_option( 'wpf_mask_old_logs' );
+
+		if ( ! is_array( $progress ) ) {
+			return;
+		}
+
+		// Scheduled first, so that it continues after an entry that runs out of memory.
+		wp_schedule_single_event( time() + MINUTE_IN_SECONDS, 'wpf_mask_old_logs' );
+
+		list( $done, $last_id ) = $progress;
+
+		$tries = isset( $progress[2] ) ? $progress[2] : 0;
+		$stop  = microtime( true ) + 10;
+
+		while ( microtime( true ) < $stop ) {
+
+			$log_id = (int) $wpdb->get_var( $wpdb->prepare( "SELECT log_id FROM {$wpdb->prefix}wpf_logging WHERE log_id > %d AND log_id <= %d ORDER BY log_id ASC LIMIT 1", $done, $last_id ) );
+
+			if ( ! $log_id && $wpdb->last_error && $tries < 5 ) {
+				update_option( 'wpf_mask_old_logs', array( $done, $last_id, $tries + 1 ), false );
+				return; // This isn't the end of the log. Try again with the next run.
+			}
+
+			if ( ! $log_id ) {
+				delete_option( 'wpf_mask_old_logs' );
+				wp_clear_scheduled_hook( 'wpf_mask_old_logs' );
+				return;
+			}
+
+			if ( $tries >= 5 ) {
+				$done  = $log_id; // It never finishes, for example because it's too large for the memory limit.
+				$tries = 0;
+				continue;
+			}
+
+			// Saved first, so that an entry that stops the script is only tried a few times.
+			update_option( 'wpf_mask_old_logs', array( $done, $last_id, $tries + 1 ), false );
+
+			$entry = self::get_old_entry( $log_id );
+			$saved = $entry || ! $wpdb->last_error;
+
+			if ( $entry ) {
+
+				$masked = self::mask_old_entry( $entry );
+
+				// The same password is often in the API calls before and after it, without anything that says
+				// it's a password. Those go first, since this entry is the only one that identifies it.
+				if ( WPF_Log_Masker::has_passwords() ) {
+
+					$nearby = self::get_nearby_entries( $log_id );
+
+					WPF_Log_Masker::forget_passwords();
+					self::mask_old_entry( $entry ); // Only the passwords from this entry.
+					$masked = self::mask_old_entry( $entry ); // Again, the message can have a password that was found in the context.
+
+					foreach ( $nearby as $nearby_id ) {
+						$nearby_entry = self::get_old_entry( $nearby_id );
+						$saved        = $nearby_entry && self::save_old_entry( $nearby_entry, self::mask_old_entry( $nearby_entry ) ) && $saved;
+					}
+
+					WPF_Log_Masker::forget_passwords(); // They could be ordinary words in unrelated entries.
+				}
+
+				$saved = $saved && self::save_old_entry( $entry, $masked );
+			}
+
+			if ( ! $saved ) {
+				return; // For example a locked table. Try again with the next run.
+			}
+
+			$done  = $log_id;
+			$tries = 0;
+		}
+
+		update_option( 'wpf_mask_old_logs', array( $done, $last_id ), false );
+	}
+
+	/**
+	 * Gets an older entry.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $log_id The entry ID.
+	 * @return array|null The message and the serialized context, or null if it doesn't exist.
+	 */
+	private static function get_old_entry( $log_id ) {
+
+		global $wpdb;
+
+		return $wpdb->get_row( $wpdb->prepare( "SELECT log_id, message, context FROM {$wpdb->prefix}wpf_logging WHERE log_id = %d", $log_id ), ARRAY_A );
+	}
+
+	/**
+	 * Gets the entries before and after an entry with a password.
+	 *
+	 * Later entries that identify a password themselves are left out. They have to stay as they are
+	 * until it's their turn, or their own nearby entries couldn't be cleaned up anymore.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $log_id The entry ID.
+	 * @return int[] The entry IDs. The entries can be several MB each, so only one is loaded at a time.
+	 */
+	private static function get_nearby_entries( $log_id ) {
+
+		$ids = array();
+
+		for ( $id = max( 1, $log_id - 50 ); $id <= $log_id + 50; $id++ ) {
+
+			$entry = $id === $log_id ? null : self::get_old_entry( $id );
+
+			if ( ! $entry ) {
+				continue;
+			}
+
+			if ( $id > $log_id ) {
+
+				WPF_Log_Masker::forget_passwords();
+				self::mask_old_entry( $entry );
+
+				if ( WPF_Log_Masker::has_passwords() ) {
+					continue;
+				}
+			}
+
+			$ids[] = $id;
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Saves an older entry, if anything in it was hidden.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $entry  The entry.
+	 * @param array $masked The entry with the passwords and keys hidden.
+	 * @return bool False if there was a database error.
+	 */
+	private static function save_old_entry( $entry, $masked ) {
+
+		global $wpdb;
+
+		return $masked === $entry || false !== $wpdb->update( "{$wpdb->prefix}wpf_logging", $masked, array( 'log_id' => $entry['log_id'] ) );
+	}
+
+	/**
+	 * Hides the passwords and keys in an entry from the database.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $entry The message and the serialized context.
+	 * @return array The entry.
+	 */
+	private static function mask_old_entry( $entry ) {
+
+		// These messages had the password in them. It can also be in the API calls that were logged after it.
+		$entry['message'] = preg_replace_callback(
+			'~^((?:User password set to|Returning generated password|Syncing LearnDash-generated password) <strong>)(.*)(</strong>)~s',
+			function ( $matches ) {
+				WPF_Log_Masker::add_secret( $matches[2] );
+				return $matches[1] . '[masked]' . $matches[3];
+			},
+			$entry['message']
+		);
+
+		$entry['message'] = WPF_Log_Masker::mask( $entry['message'] );
+
+		if ( ! empty( $entry['context'] ) ) {
+
+			$context = maybe_unserialize( $entry['context'] );
+
+			if ( false === $context ) {
+				$entry['context'] = WPF_Log_Masker::mask( $entry['context'] ); // Incomplete, but the export still shows it.
+				return $entry;
+			}
+
+			$masked = WPF_Log_Masker::mask( $context );
+
+			if ( $masked !== $context ) {
+				$entry['context'] = maybe_serialize( $masked );
+			}
+		}
+
+		return $entry;
+	}
+
+	/**
 	 * Flush all logs.
 	 *
 	 * @return void
@@ -493,7 +767,7 @@ class WPF_Log_Handler {
 	public function flush_logs() {
 
 		// Flush logs.
-		if ( ! empty( $_REQUEST['wpf-flush-logs'] ) ) { // phpcs:ignore
+		if ( ! empty( $_REQUEST['wpf-flush-logs'] ) && current_user_can( 'manage_options' ) ) { // phpcs:ignore
 
 			if ( empty( $_REQUEST['wpf_logs_submit'] ) || ! wp_verify_nonce( $_REQUEST['wpf_logs_submit'], 'wp-fusion-status-logs' ) ) { // @codingStandardsIgnoreLine.
 				wp_die( esc_html__( 'Action failed. Please refresh the page and retry.', 'wp-fusion-lite' ) );
@@ -513,6 +787,11 @@ class WPF_Log_Handler {
 	 * @since 3.46.7
 	 */
 	public function delete_logs() {
+
+		// Other plugins use the same parameters on their own screens.
+		if ( ! isset( $_REQUEST['page'] ) || 'wpf-settings-logs' !== $_REQUEST['page'] || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
 
 		// Handle individual log deletion.
 		if ( ! empty( $_REQUEST['action'] ) && 'delete' === $_REQUEST['action'] && ! empty( $_REQUEST['log'] ) && ! is_array( $_REQUEST['log'] ) ) {
@@ -602,7 +881,7 @@ class WPF_Log_Handler {
 	 */
 	public function export_logs() {
 
-		if ( ! empty( $_REQUEST['export-logs'] ) ) {
+		if ( ! empty( $_REQUEST['export-logs'] ) && current_user_can( 'manage_options' ) ) {
 
 			if ( empty( $_REQUEST['wpf_logs_submit'] ) || ! wp_verify_nonce( $_REQUEST['wpf_logs_submit'], 'wp-fusion-status-logs' ) ) { // @codingStandardsIgnoreLine.
 				wp_die( esc_html__( 'Action failed. Please refresh the page and retry.', 'wp-fusion-lite' ) );
@@ -648,15 +927,24 @@ class WPF_Log_Handler {
 			wp_die( esc_html__( 'No API request data found in log entry.', 'wp-fusion-lite' ) );
 		}
 
-		// Make sure we're using the latest authorization tokens / headers.
-		$params = wp_fusion()->crm->get_params();
+		$request = $this->get_retry_request( $context );
 
-		if ( isset( $params['headers'] ) ) {
-			$context['request_args']['headers']['Authorization'] = $params['headers']['Authorization'];
+		// Make sure we're using the latest authorization tokens / headers.
+		$params = $request ? wp_fusion()->crm->get_params() : array();
+
+		foreach ( is_array( $params ) && isset( $params['headers'] ) ? $params['headers'] : array() as $name => $value ) {
+			if ( WPF_Log_Masker::has_mask( $request['args']['headers'][ $name ] ?? '' ) ) {
+				$request['args']['headers'][ $name ] = $value;
+			}
+		}
+
+		// Never send a masked value to the CRM.
+		if ( ! $request || WPF_Log_Masker::has_mask( $request ) ) {
+			wp_die( esc_html__( 'This API call can\'t be retried from the logs. It contained a password or key that isn\'t stored in the log entry, or it wasn\'t sent to the CRM account you\'re connected to now. Please repeat the original action instead.', 'wp-fusion-lite' ) );
 		}
 
 		// Make the API call.
-		$response = wp_remote_request( $context['request_uri'], $context['request_args'] );
+		$response = wp_remote_request( $request['url'], $request['args'] );
 
 		// Log the response.
 		if ( is_wp_error( $response ) ) {
@@ -670,6 +958,35 @@ class WPF_Log_Handler {
 		exit;
 	}
 
+	/**
+	 * Gets a logged API request with the stored API keys back in place.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $context The context of the log entry.
+	 * @return array|false The url and args, or false if a password or key is missing. Masked headers
+	 *                     are allowed, the CRM provides those when the request is sent.
+	 */
+	public function get_retry_request( $context ) {
+
+		// Our keys can't go to the server of another CRM. Older entries don't say where they were sent.
+		if ( empty( $context['request_crm'] ) || self::get_crm_id() !== $context['request_crm'] ) {
+			return false;
+		}
+
+		try {
+			$request = WPF_Log_Masker::restore(
+				array(
+					'url'  => $context['request_uri'],
+					'args' => $context['request_args'],
+				)
+			);
+		} catch ( Throwable $e ) {
+			return false;
+		}
+
+		return WPF_Log_Masker::has_mask( array( $request['url'], array_diff_key( $request['args'], array( 'headers' => true ) ) ) ) ? false : $request;
+	}
 
 	/**
 	 * Logging tab content
@@ -835,6 +1152,10 @@ class WPF_Log_Handler {
 			$level = 'error';
 		}
 
+		// Hide passwords and keys, before anything else can store, forward or change the entry.
+		$context = WPF_Log_Masker::mask( $context );
+		$message = WPF_Log_Masker::mask( $message );
+
 		// Change "tags" to "lists" etc. in the message.
 		$message = wp_fusion()->settings->set_tag_labels( $message, false, 'wp-fusion-lite' );
 
@@ -863,6 +1184,12 @@ class WPF_Log_Handler {
 
 		if ( wpf_get_option( 'logging_errors_only' ) && 'error' !== $level ) {
 			return;
+		}
+
+		foreach ( array( 'meta_array', 'meta_array_nofilter' ) as $type ) {
+			if ( ! empty( $context[ $type ] ) && is_array( $context[ $type ] ) ) {
+				$context[ $type ] = self::flatten_change_records( $context[ $type ] );
+			}
 		}
 
 		// Filter out irrelevant meta fields and show any field format changes (don't do it when loading data).
@@ -896,8 +1223,8 @@ class WPF_Log_Handler {
 							'type'     => $contact_fields[ $key ]['type'],
 						);
 
-						if ( 'date' === $contact_fields[ $key ]['type'] && false === $filtered_value ) {
-							wpf_log( 'notice', $user, 'Unable to convert date value <strong>' . $data . '</strong> into a timestamp (using <code>strtotime()</code>).', array( 'source' => wp_fusion()->crm->slug ) );
+						if ( 'date' === $contact_fields[ $key ]['type'] && false === $filtered_value && is_scalar( $data ) ) {
+							wpf_log( 'notice', $user, 'Unable to convert date value <strong>' . esc_html( $data ) . '</strong> into a timestamp (using <code>strtotime()</code>).', array( 'source' => wp_fusion()->crm->slug ) );
 						}
 					}
 				}
@@ -939,13 +1266,16 @@ class WPF_Log_Handler {
 
 		// Save it so it can be retried.
 		if ( 'error' === $level && ! empty( $this->error_last ) ) {
-			$context['request_uri']  = $this->error_last['url'];
-			$context['request_args'] = $this->error_last['args'];
 
-			$message .= '<hr>' . $this->error_last['message'];
-
+			$call             = WPF_Log_Masker::mask( $this->error_last );
+			$message         .= '<hr>' . self::get_http_message( $call );
 			$this->error_last = array();
 
+			if ( isset( $call['url'] ) ) {
+				$context['request_uri']  = $call['url'];
+				$context['request_args'] = $call['args'];
+				$context['request_crm']  = $call['crm'];
+			}
 		}
 
 		do_action( 'wpf_log_handled', $timestamp, $level, $user, $message, $source, $context );
@@ -953,6 +1283,28 @@ class WPF_Log_Handler {
 		$result = $this->add( $timestamp, $level, $user, $message, $source, $context );
 
 		return $result;
+	}
+
+	/**
+	 * Converts submitted arrays that look like one of our own change records to text.
+	 *
+	 * What happened to a value is stored as an array with an "original" key, and the log viewer
+	 * goes by that key. A form can submit an array with the same keys.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array $values The field values being logged.
+	 * @return array The field values.
+	 */
+	public static function flatten_change_records( $values ) {
+
+		foreach ( $values as $key => $value ) {
+			if ( is_array( $value ) && ( array_key_exists( 'original', $value ) || array_key_exists( 'pseudo', $value ) ) ) {
+				$values[ $key ] = wpf_print_r( $value, true );
+			}
+		}
+
+		return $values;
 	}
 
 	/**
@@ -1135,6 +1487,10 @@ class WPF_Log_Handler {
 	 */
 	private function log_table_bulk_actions() {
 
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
 		if ( empty( $_REQUEST['wpf_logs_submit'] ) || ! wp_verify_nonce( $_REQUEST['wpf_logs_submit'], 'wp-fusion-status-logs' ) ) {
 			wp_die( esc_html__( 'Action failed. Please refresh the page and retry.', 'wp-fusion-lite' ) );
 		}
@@ -1270,6 +1626,8 @@ class WPF_Log_Handler {
 		if ( false !== strpos( $error['message'], 'Allowed memory size' ) ) {
 
 			// Out of memory
+
+			$this->error_last = array(); // There isn't enough left to describe the last API call.
 
 			$this->handle( 'error', wpf_get_current_user_id(), '<strong>PHP out of memory error.</strong> This may have affected WP Fusion\'s functionality. Consider increasing the available memory on your site or deactivating some plugins. ' . nl2br( $error['message'] ) . '<br /><br />' . $error['file'] . ':' . $error['line'] );
 

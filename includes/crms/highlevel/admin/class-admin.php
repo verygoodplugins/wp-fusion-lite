@@ -128,8 +128,9 @@ class WPF_HighLevel_Admin {
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
 
 		$args = array(
-			'redirect' => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings' ),
-			'action'   => "wpf_get_{$this->slug}_token",
+			'redirect'  => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings' ),
+			'action'    => "wpf_get_{$this->slug}_token",
+			'wpf_state' => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, 'https://wpfusion.com/oauth/' ) );
@@ -146,9 +147,15 @@ class WPF_HighLevel_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['state'] ) && 'wpfhighlevel' === $_GET['state'] ) {
 
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
+
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
-			$this->crm->authorize( $code );
+			if ( ! $this->crm->authorize( $code ) ) {
+				return; // Redirecting would lose the error message.
+			}
 
 			wp_safe_redirect( admin_url( 'options-general.php?page=wpf-settings#setup' ) );
 			exit;
@@ -306,6 +313,7 @@ class WPF_HighLevel_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		if ( isset( $_POST['highlevel_token'] ) ) {
 			$access_token = sanitize_text_field( wp_unslash( $_POST['highlevel_token'] ) );

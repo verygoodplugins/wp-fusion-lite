@@ -143,7 +143,7 @@ class WPF_NationBuilder {
 		add_action( 'wpf_settings_notices', array( $this, 'api_key_warning' ) );
 		add_action( 'admin_notices', array( $this, 'api_key_warning' ) );
 
-		$url_slug = wpf_get_option( 'nationbuilder_slug' );
+		$url_slug = $this->get_url_slug();
 
 		if ( ! empty( $url_slug ) ) {
 			$this->edit_url = 'https://' . $url_slug . '.nationbuilder.com/admin/signups/%d';
@@ -282,7 +282,7 @@ class WPF_NationBuilder {
 		// Get saved data from DB.
 		if ( empty( $access_token ) || empty( $url_slug ) ) {
 			$access_token = wpf_get_option( 'nationbuilder_token' );
-			$url_slug     = wpf_get_option( 'nationbuilder_slug' );
+			$url_slug     = $this->get_url_slug();
 		}
 
 		// Proactively refresh the token if it is about to expire.
@@ -313,6 +313,20 @@ class WPF_NationBuilder {
 		$this->url_slug = $url_slug;
 
 		return $this->params;
+	}
+
+	/**
+	 * Gets the saved slug, if it is only a slug and not another server's address.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return string The slug, or an empty string.
+	 */
+	protected function get_url_slug() {
+
+		$slug = wpf_get_option( 'nationbuilder_slug' );
+
+		return $slug && WPF_CRM_Base::check_saved_url( 'https://' . $slug . '.nationbuilder.com', array( '.nationbuilder.com' ), $this->slug, $this->name ) ? $slug : '';
 	}
 
 	/**
@@ -347,7 +361,7 @@ class WPF_NationBuilder {
 		}
 
 		if ( empty( $url_slug ) ) {
-			$url_slug = wpf_get_option( 'nationbuilder_slug' );
+			$url_slug = $this->get_url_slug();
 		}
 
 		$body = array(

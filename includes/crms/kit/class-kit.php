@@ -422,25 +422,10 @@ class WPF_Kit {
 
 		add_filter( 'http_response', array( $this, 'handle_http_response' ), 50, 3 );
 
+		$response = WPF_CRM_Base::parse_oauth_token_response( $response );
+
 		if ( is_wp_error( $response ) ) {
-			wp_fusion()->admin_notices->add_notice( 'Error requesting authorization code: ' . $response->get_error_message() );
-			wpf_log( 'error', 0, 'Error requesting authorization code: ' . $response->get_error_message() );
-			return false;
-		}
-
-		$code = wp_remote_retrieve_response_code( $response );
-		if ( 200 !== $code ) {
-			wp_fusion()->admin_notices->add_notice( $code . ' error requesting authorization: ' . wp_remote_retrieve_body( $response ) );
-			wpf_log( 'error', 0, $code . ' error requesting authorization: ' . wp_remote_retrieve_body( $response ) );
-			return false;
-		}
-
-		$response = json_decode( wp_remote_retrieve_body( $response ) );
-
-		if ( ! isset( $response->access_token ) ) {
-			wp_fusion()->admin_notices->add_notice( 'Error: No access token in response.' );
-			wpf_log( 'error', 0, 'Error: No access token in response: ' . wp_json_encode( $response ) );
-			return false;
+			return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 		}
 
 		wp_fusion()->settings->set( 'kit_token', $response->access_token );
@@ -448,7 +433,7 @@ class WPF_Kit {
 		wp_fusion()->settings->set( 'connection_configured', true );
 
 		// Save refresh token if provided.
-		if ( isset( $response->refresh_token ) ) {
+		if ( ! empty( $response->refresh_token ) ) {
 			wp_fusion()->settings->set( 'kit_refresh_token', $response->refresh_token );
 		}
 
@@ -511,7 +496,7 @@ class WPF_Kit {
 
 		$response = json_decode( $response_body );
 
-		if ( ! isset( $response->access_token ) ) {
+		if ( empty( $response->access_token ) ) {
 			wpf_log( 'error', 0, 'Kit token refresh failed: No access token in response: ' . wp_json_encode( $response ) );
 			return new WP_Error( 'error', 'No access token in refresh response.' );
 		}

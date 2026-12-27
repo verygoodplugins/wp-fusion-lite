@@ -91,6 +91,10 @@ class WPF_AJAX {
 
 			}
 
+			if ( ! $this->is_tag_change_allowed( $tag_id, 'apply' ) ) {
+				continue;
+			}
+
 			$tags_to_apply[] = $tag_id;
 		}
 
@@ -145,6 +149,10 @@ class WPF_AJAX {
 
 			}
 
+			if ( ! $this->is_tag_change_allowed( $tag_id, 'remove' ) ) {
+				continue;
+			}
+
 			$tags_to_remove[] = $tag_id;
 		}
 
@@ -160,10 +168,9 @@ class WPF_AJAX {
 	/**
 	 * Whether the request has a real login or a validated auto-login session.
 	 *
-	 * A wpf_contact cookie with only a user_id still populates auto-login
-	 * state. With auto_login_current_user on, that also makes
-	 * is_user_logged_in() true, so the cookie is checked before the
-	 * WordPress login. The contact ID in the cookie must match the one
+	 * With auto_login_current_user on, an auto-login session also makes
+	 * is_user_logged_in() true, so the session is checked before the
+	 * WordPress login. The contact ID in the session must match the one
 	 * stored for that user.
 	 *
 	 * @since 3.48.1
@@ -173,8 +180,8 @@ class WPF_AJAX {
 	 */
 	private function has_tag_session() {
 
-		// Checked first. auto_login_current_user copies the cookie user into
-		// $current_user, which makes is_user_logged_in() true for a bad cookie.
+		// Checked first. auto_login_current_user copies the temporary user into
+		// $current_user, which makes is_user_logged_in() true.
 		if ( doing_wpf_auto_login() ) {
 
 			if ( ! defined( 'WPF_CONTACT_ID_META_KEY' ) ) {
@@ -329,6 +336,62 @@ class WPF_AJAX {
 	}
 
 	/**
+	 * Whether a tag from the browser may be applied or removed.
+	 *
+	 * Allowed by default, so existing JavaScript snippets keep working. A site
+	 * can refuse individual tags, for example to limit browsers to a short
+	 * list of tags, or to refuse removals.
+	 *
+	 * @since 3.48.4
+	 * @access private
+	 *
+	 * @param  string|int $tag_id Tag ID, already checked to exist.
+	 * @param  string     $action Either 'apply' or 'remove'.
+	 * @return bool Whether the change is allowed.
+	 */
+	private function is_tag_change_allowed( $tag_id, $action ) {
+
+		$user_id = wpf_get_current_user_id();
+
+		/**
+		 * Filters whether the browser may apply or remove a tag through the
+		 * apply_tags and remove_tags AJAX routes.
+		 *
+		 * Runs for every tag in the request, after it was matched to an
+		 * existing tag. A refused tag is skipped and logged, and the rest of
+		 * the request carries on. Compare IDs as strings, since the type
+		 * depends on the CRM. The result is cast to a boolean, so a callback
+		 * that returns nothing refuses the tag. Always return true or false.
+		 *
+		 * These routes are also used by WP Fusion's own "Apply tags on view",
+		 * delay and link click features, so an allowlist must include the tags
+		 * those features use.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param bool       $allowed Whether the change is allowed. Default true.
+		 * @param string|int $tag_id  The tag ID.
+		 * @param string     $action  Either 'apply' or 'remove'.
+		 * @param int        $user_id The ID of the current user.
+		 */
+		$allowed = (bool) apply_filters( 'wpf_tags_ajax_tag_allowed', true, $tag_id, $action, $user_id );
+
+		if ( ! $allowed ) {
+			wpf_log(
+				'notice',
+				$user_id,
+				sprintf(
+					'The tag <strong>%s</strong> was not %s from the browser because the <code>wpf_tags_ajax_tag_allowed</code> filter refused it.',
+					esc_html( wp_fusion()->user->get_tag_label( $tag_id ) ),
+					'apply' === $action ? 'applied' : 'removed'
+				)
+			);
+		}
+
+		return $allowed;
+	}
+
+	/**
 	 * Resolve a request tag to an ID that already exists locally.
 	 *
 	 * CRMs that support add_tags make get_tag_id() return an unknown label,
@@ -336,12 +399,12 @@ class WPF_AJAX {
 	 * only accepts tags already present in the available tags list.
 	 *
 	 * @since 3.48.1
-	 * @access private
+	 * @since 3.48.4 Made public, for WPF_API::thrivecart().
 	 *
 	 * @param string $tag Tag name or ID from the request.
 	 * @return mixed Existing tag ID, or false.
 	 */
-	private function get_existing_tag_id( $tag ) {
+	public function get_existing_tag_id( $tag ) {
 
 		$tag_id = wp_fusion()->user->get_tag_id( $tag );
 

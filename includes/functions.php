@@ -844,6 +844,27 @@ function wpf_update_option( $key, $value ) {
 }
 
 /**
+ * Runs wp_kses(), but keeps text after a "<" that isn't part of a tag.
+ *
+ * A "<" with no ">" after it can't be a whole tag. Since WordPress 7.2 wp_kses()
+ * removes everything after one, which would cut off a password like "Pa<ss w0rd".
+ * Earlier versions encoded it, so do the same.
+ *
+ * @since 3.48.4
+ *
+ * @param string $value        The value.
+ * @param array  $allowed_html The allowed HTML.
+ * @return string The value with only the allowed HTML.
+ */
+function wpf_kses( $value, $allowed_html ) {
+
+	$end = strrpos( $value, '>' );
+	$end = false === $end ? 0 : $end + 1;
+
+	return wp_kses( substr( $value, 0, $end ) . str_replace( '<', '&lt;', substr( $value, $end ) ), $allowed_html );
+}
+
+/**
  * Clean variables using sanitize_textarea_field. Arrays are cleaned
  * recursively. Non-scalar values are ignored.
  *
@@ -871,12 +892,57 @@ function wpf_clean( $var ) {
 			}
 
 			$allowed_html = apply_filters( 'wpf_wp_kses_allowed_html', wp_kses_allowed_html( 'post' ) );
-			$var          = wp_kses( $var, $allowed_html );
-			$var          = htmlspecialchars_decode( $var ); // we need special characters to be left alone.
+			$safe_html    = wpf_kses( $var, $allowed_html );
+			$var          = htmlspecialchars_decode( $safe_html ); // we need special characters to be left alone.
+			$recheck      = wpf_kses( $var, $allowed_html );
+
+			// Keep the encoded characters if decoding them created HTML that isn't allowed, or a "<" that is text to
+			// KSES but that a browser would read as a script, or as a tag with attributes, like "<img a<1 src=x".
+			// Any other "<" is safe to decode, like in a password.
+			if ( htmlspecialchars_decode( $recheck ) !== htmlspecialchars_decode( $var )
+				|| 0 !== preg_match( '/&lt;(?:(?:script|style)(?:[\s\/>]|$)|[a-z][^>]*(?:[\s\/"\']|&quot;|&#0?39;)[a-z:-]{3,}\s*=)/i', $recheck ) ) {
+				return $safe_html;
+			}
 		}
 
 		return $var;
 	}
+}
+
+/**
+ * Unserializes a value from a request or an uploaded file, without creating any objects.
+ *
+ * @since 3.48.4
+ *
+ * @param mixed $value The value.
+ * @return mixed The unserialized array or scalar, with an empty string in place of any objects.
+ *               Serialized objects, serialized arrays with references, and values that aren't
+ *               serialized are returned unchanged. False if the serialized data is broken.
+ */
+function wpf_safe_unserialize( $value ) {
+
+	// References (R:1;) let a short text repeat the same array millions of times, or put it inside of itself.
+	if ( ! is_string( $value ) || ! is_serialized( $value ) || 0 !== preg_match( '/;R:\+?\d+;/', $value ) ) {
+		return $value;
+	}
+
+	// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged
+	$data = @unserialize( trim( $value ), array( 'allowed_classes' => false ) );
+
+	if ( is_object( $data ) ) {
+		return $value;
+	}
+
+	if ( is_array( $data ) ) {
+		array_walk_recursive(
+			$data,
+			function ( &$item ) {
+				$item = is_object( $item ) ? '' : $item;
+			}
+		);
+	}
+
+	return $data;
 }
 
 /**
@@ -933,6 +999,139 @@ function wpf_clean_tags( $tags ) {
 }
 
 /**
+ * Whether a tag name can never be turned into HTML markup.
+ *
+ * @since 3.48.4
+ *
+ * @param mixed $tag_name The tag name.
+ * @return bool True if no form of the name opens an HTML tag.
+ */
+function wpf_is_safe_tag_name( $tag_name ) {
+
+	if ( ! is_scalar( $tag_name ) ) {
+		return false;
+	}
+
+	// Every transformation the name can go through before it is stored or displayed.
+	$transforms = array(
+		static function ( $value ) {
+			return html_entity_decode( $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		},
+		static function ( $value ) {
+			return preg_replace( '/%[a-f0-9]{2}/i', '', $value );
+		},
+		static function ( $value ) {
+			return htmlspecialchars_decode( sanitize_text_field( $value ), ENT_QUOTES );
+		},
+		'wpf_clean',
+	);
+
+	$forms   = array( (string) $tag_name );
+	$checked = array();
+
+	for ( $depth = 0; $depth < 6 && ! empty( $forms ); $depth++ ) {
+
+		$next = array();
+
+		foreach ( $forms as $form ) {
+
+			if ( isset( $checked[ $form ] ) ) {
+				continue;
+			}
+
+			$checked[ $form ] = true;
+
+			// A "<" directly followed by a letter, "/", "!" or "?" starts a tag. Forms kses would
+			// still read as a tag, like "< img", are caught in the wpf_clean() form.
+			if ( preg_match( '/<[a-z!\/?]/i', $form ) ) {
+				return false;
+			}
+
+			foreach ( $transforms as $transform ) {
+				$next[] = (string) $transform( $form );
+			}
+		}
+
+		$forms = array_diff( array_unique( $next ), array_keys( $checked ) );
+	}
+
+	// Still changing after the last pass: treat it as unsafe.
+	return empty( $forms );
+}
+
+/**
+ * Sanitizes a tag name a user submitted to create a new tag.
+ *
+ * @since 3.48.4
+ *
+ * @param mixed $tag_name The submitted tag name.
+ * @return string|WP_Error The tag name, or an error if the current user may not create it.
+ */
+function wpf_sanitize_new_tag_name( $tag_name ) {
+
+	if ( ! is_scalar( $tag_name ) ) {
+		return '';
+	}
+
+	$tag_name = trim( htmlspecialchars_decode( sanitize_text_field( (string) $tag_name ), ENT_QUOTES ) );
+
+	// Users with unfiltered_html can already add any HTML to the site.
+	if ( '' !== $tag_name && ! current_user_can( 'unfiltered_html' ) && ! wpf_is_safe_tag_name( $tag_name ) ) {
+		return new WP_Error( 'error', __( 'Tag names cannot contain HTML.', 'wp-fusion-lite' ) );
+	}
+
+	return $tag_name;
+}
+
+/**
+ * Prepares tooltip HTML for a data-tip attribute.
+ *
+ * The browser decodes the attribute, and TipTip then shows the result as HTML, so text has to
+ * survive two rounds of decoding. esc_attr() doesn't encode entities again, and covers only one.
+ *
+ * @since 3.48.4
+ *
+ * @param string $html The tooltip HTML, with any variable text in it already escaped.
+ * @return string The attribute value.
+ */
+function wpf_tooltip_attr( $html ) {
+
+	$allowed_html = array(
+		'a'      => array(
+			'href'   => true,
+			'target' => true,
+		),
+		'br'     => array(),
+		'code'   => array(),
+		'em'     => array(),
+		'strong' => array(),
+	);
+
+	return htmlspecialchars( wp_kses( $html, $allowed_html ), ENT_QUOTES, 'UTF-8', true );
+}
+
+/**
+ * Replaces a word in the text of some HTML, but not in the tags and their attributes.
+ *
+ * @since 3.48.4
+ *
+ * @param string $search  The word to replace.
+ * @param string $replace The replacement, as HTML that is safe to print.
+ * @param string $html    The HTML.
+ * @return string The HTML.
+ */
+function wpf_replace_in_text( $search, $replace, $html ) {
+
+	return preg_replace_callback(
+		'/<(?:[^>"\']++|"[^"]*"|\'[^\']*\')*+>|' . preg_quote( $search, '/' ) . '/',
+		function ( $matches ) use ( $search, $replace ) {
+			return $search === $matches[0] ? $replace : $matches[0];
+		},
+		$html
+	);
+}
+
+/**
  * Shortcodes added to the block editor sometimes have their quotes encoded. This fixes that.
  *
  * @since  3.41.39
@@ -952,6 +1151,54 @@ function wpf_shortcode_atts( $atts ) {
 	$atts = array_map( 'sanitize_text_field', $atts );
 
 	return $atts;
+}
+
+/**
+ * Whether a user field holds a login credential, token, or other secret.
+ *
+ * These fields are never displayed or tested by the [user_meta] and [user_meta_if] shortcodes.
+ *
+ * @since 3.48.4
+ *
+ * @param string $field The users table column or user meta key.
+ * @return bool Whether or not the field is restricted.
+ */
+function wpf_is_restricted_user_field( $field ) {
+
+	// Core's own credentials can't be allowed by a filter.
+	if ( in_array( strtolower( $field ), array( 'user_pass', 'user_activation_key', 'session_tokens', '_application_passwords', '_new_email' ), true ) ) {
+		return true;
+	}
+
+	$words = array(
+		'[a-z0-9]*(?:hash|passwords?|passwd|pwd|secrets?|tokens?)',
+		'(?:ldap|my|user)?pass(?:codes?|keys?|phrases?)?',
+		'credentials?',
+		'jwt',
+		'mfa',
+		'nonce',
+		'[ht]?otp',
+		'security[_-]?answers?',
+		'tfa',
+		'(?:2|two[_-]?)fa(?:ctor)?',
+		'(?:access|activation|api|[a-z0-9]*auth|confirm(?:ation)?|consumer|encryption|login(?:[_-]?url)?|priv|private|reset|signing|[a-z0-9]*verification|verify)[_-]?keys?',
+		'(?:activation|auth|backup|confirm|recovery|reset|[a-z0-9]*verification|verify)[_-]?codes?',
+		'auth[_-]?cookies?',
+	);
+
+	// Match whole words only, so passport_number and hashtag are not affected. This also splits camelCase keys.
+	$key        = strtolower( preg_replace( '/([a-z0-9])([A-Z])/', '$1_$2', $field ) );
+	$restricted = 1 === preg_match( '/(?<![a-z0-9\x80-\xff])(?:' . implode( '|', $words ) . ')\d*(?![a-z0-9\x80-\xff])/', $key );
+
+	/**
+	 * Filters whether a user field is treated as a secret.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param bool   $restricted Whether or not the field is restricted.
+	 * @param string $field      The users table column or user meta key.
+	 */
+	return (bool) apply_filters( 'wpf_is_restricted_user_field', $restricted, $field );
 }
 
 

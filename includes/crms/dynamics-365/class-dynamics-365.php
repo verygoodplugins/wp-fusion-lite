@@ -128,7 +128,8 @@ class WPF_Dynamics_365 {
 	 */
 	public function __construct() {
 
-		$rest_url = wpf_get_option( 'dynamics_365_rest_url' );
+		$rest_url = set_url_scheme( (string) wpf_get_option( 'dynamics_365_rest_url' ), 'https' );
+		$rest_url = WPF_CRM_Base::check_saved_url( $rest_url, array( '.dynamics.com' ), $this->slug, $this->name );
 
 		if ( ! empty( $rest_url ) ) {
 			$this->url = rtrim( $rest_url, '/' ) . '/api/data/v9.0';
@@ -160,8 +161,8 @@ class WPF_Dynamics_365 {
 
 		$this->object_type_singular = substr( $this->object_type, 0, -1 );
 
-		if ( ! empty( wpf_get_option( 'dynamics_365_rest_url' ) ) ) {
-			$this->edit_url = rtrim( wpf_get_option( 'dynamics_365_rest_url' ), '/' ) . '/main.aspx?forceUCI=1&pagetype=entityrecord&etn=' . $this->object_type_singular . '&id=%s';
+		if ( ! empty( $this->url ) ) {
+			$this->edit_url = str_replace( '/api/data/v9.0', '', $this->url ) . '/main.aspx?forceUCI=1&pagetype=entityrecord&etn=' . $this->object_type_singular . '&id=%s';
 		}
 	}
 
@@ -321,6 +322,26 @@ class WPF_Dynamics_365 {
 
 
 	/**
+	 * Check a record ID before it goes into a filter or a URL.
+	 *
+	 * Dynamics 365 record IDs are GUIDs. Braces are removed, since Web API URLs use the bare GUID.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param mixed  $id   The record ID, with or without braces.
+	 * @param string $code The error code. With "not_found", WP Fusion looks the contact up again by email.
+	 * @return string|WP_Error The GUID without braces, or an error.
+	 */
+	private function check_guid( $id, $code = 'not_found' ) {
+
+		if ( is_string( $id ) && preg_match( '/^(\{)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?(1)\})$/iD', $id, $matches ) ) {
+			return $matches[2];
+		}
+
+		return new WP_Error( $code, 'Invalid Dynamics 365 ID: ' . esc_html( is_scalar( $id ) ? (string) $id : gettype( $id ) ) );
+	}
+
+	/**
 	 * Initialize connection.
 	 *
 	 * This is run during the setup process to validate that the user has
@@ -339,7 +360,7 @@ class WPF_Dynamics_365 {
 			return true;
 		}
 
-		if ( empty( wpf_get_option( 'dynamics_365_rest_url' ) ) ) {
+		if ( empty( $this->url ) ) {
 			return new WP_Error( 'error', __( 'Please enter your Dynamics 365 CRM URL (it must end with dynamics.com) before connecting.', 'wp-fusion-lite' ) );
 		}
 
@@ -453,29 +474,35 @@ class WPF_Dynamics_365 {
 		);
 
 		$response = wp_remote_post( $url, $params );
+		$response = $this->parse_token_response( $response );
+
 		if ( is_wp_error( $response ) ) {
 			return $response;
 		}
-		$response = json_decode( wp_remote_retrieve_body( $response ) );
-
-		if ( isset( $response->error ) ) {
-
-			// The OAuth token endpoint returns the flat error shape
-			// ( { "error": "...", "error_description": "AADSTS..." } ), not the
-			// nested data-API shape, so read error_description here.
-			$message = ! empty( $response->error_description ) ? $response->error_description : $response->error;
-
-			if ( $this->is_expired_secret_error( $response ) ) {
-				$message = $this->get_expired_secret_message();
-			}
-
-			return new WP_Error( 'error', $message );
-		}
 
 		wp_fusion()->settings->set( 'dynamics_365_access_token', $response->access_token );
-		wp_fusion()->settings->set( 'dynamics_365_refresh_token', $response->refresh_token );
+		wp_fusion()->settings->set( 'dynamics_365_refresh_token', $response->refresh_token ? $response->refresh_token : $refresh_token );
 
 		return $response->access_token;
+	}
+
+	/**
+	 * Checks an answer from the token endpoint, and explains an expired client secret.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param array|WP_Error $response The HTTP response.
+	 * @return object|WP_Error The decoded answer, or an error.
+	 */
+	public function parse_token_response( $response ) {
+
+		$tokens = WPF_CRM_Base::parse_oauth_token_response( $response );
+
+		if ( is_wp_error( $tokens ) && $this->is_expired_secret_error( (object) array( 'error_description' => $tokens->get_error_message() ) ) ) {
+			return new WP_Error( 'error', $this->get_expired_secret_message() );
+		}
+
+		return $tokens;
 	}
 
 	/**
@@ -612,8 +639,8 @@ class WPF_Dynamics_365 {
 		$lookup_field = wp_fusion()->crm->get_crm_field( 'user_email', 'emailaddress1' );
 		$lookup_field = apply_filters( 'wpf_dynamics_365_lookup_field', $lookup_field );
 
-		// Escape single quotes by doubling them.
-		$email_address = str_replace( "'", "''", $email_address );
+		// Escape single quotes by doubling them, then encode for the URL.
+		$email_address = rawurlencode( str_replace( "'", "''", $email_address ) );
 
 		$request  = $this->url . '/' . $this->object_type . '?$filter=' . $lookup_field . ' eq \'' . $email_address . '\'';
 		$response = wp_safe_remote_get( $request, $this->get_params() );
@@ -642,6 +669,11 @@ class WPF_Dynamics_365 {
 	 */
 	public function get_tags( $contact_id ) {
 
+		$contact_id = $this->check_guid( $contact_id );
+		if ( is_wp_error( $contact_id ) ) {
+			return $contact_id;
+		}
+
 		$request  = $this->url . '/listmembers?$filter=_entityid_value%20eq%20\'' . $contact_id . '\'&$select=_listid_value';
 		$response = wp_safe_remote_get( $request, $this->get_params() );
 
@@ -665,9 +697,19 @@ class WPF_Dynamics_365 {
 	 */
 	public function apply_tags( $tags, $contact_id ) {
 
+		$contact_id = $this->check_guid( $contact_id );
+		if ( is_wp_error( $contact_id ) ) {
+			return $contact_id;
+		}
+
 		$params = $this->get_params();
 
 		foreach ( $tags as $tag ) {
+
+			$tag = $this->check_guid( $tag, 'error' );
+			if ( is_wp_error( $tag ) ) {
+				return $tag;
+			}
 
 			$params['body'] = wp_json_encode( array( 'EntityId' => $contact_id ) );
 			$request        = $this->url . '/lists(' . $tag . ')/Microsoft.Dynamics.CRM.AddMemberList';
@@ -692,10 +734,21 @@ class WPF_Dynamics_365 {
 	 */
 	public function remove_tags( $tags, $contact_id ) {
 
+		$contact_id = $this->check_guid( $contact_id );
+		if ( is_wp_error( $contact_id ) ) {
+			return $contact_id;
+		}
+
 		$params = $this->get_params();
 		$body   = array();
 
 		foreach ( $tags as $tag ) {
+
+			$tag = $this->check_guid( $tag, 'error' );
+			if ( is_wp_error( $tag ) ) {
+				return $tag;
+			}
+
 			$body['ListMember']['listmemberid'] = $contact_id;
 			$params['body']                     = wp_json_encode( $body );
 			$request                            = $this->url . '/lists(' . $tag . ')/Microsoft.Dynamics.CRM.RemoveMemberList';
@@ -789,6 +842,11 @@ class WPF_Dynamics_365 {
 	 */
 	public function update_contact( $contact_id, $data ) {
 
+		$contact_id = $this->check_guid( $contact_id );
+		if ( is_wp_error( $contact_id ) ) {
+			return $contact_id;
+		}
+
 		$data = $this->format_lookup_fields( $data );
 
 		$request          = $this->url . '/' . $this->object_type . '(' . $contact_id . ')';
@@ -813,6 +871,11 @@ class WPF_Dynamics_365 {
 	 * @return array|WP_Error User meta data that was returned.
 	 */
 	public function load_contact( $contact_id ) {
+
+		$contact_id = $this->check_guid( $contact_id );
+		if ( is_wp_error( $contact_id ) ) {
+			return $contact_id;
+		}
 
 		$request  = $this->url . '/' . $this->object_type . '(' . $contact_id . ')';
 		$response = wp_safe_remote_get( $request, $this->get_params() );
@@ -850,9 +913,14 @@ class WPF_Dynamics_365 {
 	 * @since 3.38.43
 	 *
 	 * @param string $tag The tag ID or name to search for.
-	 * @return array Contact IDs returned.
+	 * @return array|WP_Error Contact IDs returned.
 	 */
 	public function load_contacts( $tag ) {
+
+		$tag = $this->check_guid( $tag, 'error' );
+		if ( is_wp_error( $tag ) ) {
+			return $tag;
+		}
 
 		$request  = $this->url . '/listmembers?$filter=_listid_value eq \'' . $tag . '\'&$select=_entityid_value';
 		$response = wp_safe_remote_get( $request, $this->get_params() );

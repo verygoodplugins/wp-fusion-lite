@@ -163,11 +163,16 @@ class WPF_HighLevel {
 	 */
 	public function format_post_data( $post_data ) {
 
-		$payload = json_decode( file_get_contents( 'php://input' ) );
+		if ( empty( $post_data['contact_id'] ) ) {
 
-		$post_data['contact_id'] = sanitize_text_field( $payload->contact_id );
+			$payload = json_decode( file_get_contents( 'php://input' ) );
 
-		if ( ! empty( $post_data['tags'] ) ) {
+			if ( is_object( $payload ) && ! empty( $payload->contact_id ) ) {
+				$post_data['contact_id'] = sanitize_text_field( $payload->contact_id );
+			}
+		}
+
+		if ( ! empty( $post_data['tags'] ) && is_string( $post_data['tags'] ) ) {
 			$post_data['tags'] = explode( ',', sanitize_text_field( $post_data['tags'] ) );
 		}
 
@@ -528,18 +533,13 @@ class WPF_HighLevel {
 		);
 
 		$response = wp_safe_remote_post( 'https://services.leadconnectorhq.com/oauth/token', $params );
+		$response = WPF_CRM_Base::parse_oauth_token_response( $response );
 
 		if ( is_wp_error( $response ) ) {
-			wp_fusion()->admin_notices->add_notice( 'Error requesting authorization code: ' . $response->get_error_message() );
-			wpf_log( 'error', 0, 'Error requesting authorization code: ' . $response->get_error_message() );
-			return false;
-		} elseif ( 403 === wp_remote_retrieve_response_code( $response ) ) {
-			wp_fusion()->admin_notices->add_notice( '403 error requesting authorization code: ' . wp_remote_retrieve_body( $response ) );
-			wpf_log( 'error', 0, '403 error requesting authorization code: ' . wp_remote_retrieve_body( $response ) );
-			return false;
+			return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 		}
 
-		$response = json_decode( wp_remote_retrieve_body( $response ) );
+		$access_token = $response->access_token;
 
 		wp_fusion()->settings->set( 'highlevel_refresh_token', $response->refresh_token );
 		wp_fusion()->settings->set( 'highlevel_token', $response->access_token );
@@ -573,7 +573,7 @@ class WPF_HighLevel {
 
 		}
 
-		return $response->refresh_token;
+		return $access_token;
 	}
 
 	/**
@@ -647,12 +647,11 @@ class WPF_HighLevel {
 		);
 
 		$response = wp_remote_post( 'https://services.leadconnectorhq.com/oauth/locationToken', $params );
+		$response = WPF_CRM_Base::parse_oauth_token_response( $response );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;
 		}
-
-		$response = json_decode( wp_remote_retrieve_body( $response ) );
 
 		wp_fusion()->settings->set( 'highlevel_token_' . $this->location_id, $response->access_token );
 

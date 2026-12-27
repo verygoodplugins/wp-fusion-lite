@@ -132,6 +132,7 @@ class WPF_UserEngage_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$domain  = sanitize_text_field( wp_unslash( $_POST['userengage_domain'] ) );
 		$api_key = sanitize_text_field( wp_unslash( $_POST['userengage_key'] ) );

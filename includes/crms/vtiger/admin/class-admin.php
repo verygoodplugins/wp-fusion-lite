@@ -136,6 +136,7 @@ class WPF_Vtiger_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$vtiger_domain = esc_url_raw( $_POST['vtiger_domain'] );
 		$username      = sanitize_text_field( $_POST['vtiger_username'] );

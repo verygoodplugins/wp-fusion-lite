@@ -203,6 +203,7 @@ class WPF_Customer_IO_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 		$region = isset( $_POST[ "{$this->slug}_region" ] ) ? sanitize_text_field( wp_unslash( $_POST[ "{$this->slug}_region" ] ) ) : false;
 
 		$api_key = isset( $_POST[ "{$this->slug}_api_key" ] ) ? sanitize_text_field( wp_unslash( $_POST[ "{$this->slug}_api_key" ] ) ) : false;

@@ -97,9 +97,10 @@ class WPF_Constant_Contact_Admin {
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
 
 		$args = array(
-			'redirect' => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=' . $this->slug ),
-			'action'   => "wpf_get_{$this->slug}_token",
-			'version'  => WP_FUSION_VERSION,
+			'redirect'  => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=' . $this->slug ),
+			'action'    => "wpf_get_{$this->slug}_token",
+			'version'   => WP_FUSION_VERSION,
+			'wpf_state' => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, 'https://wpfusion.com/oauth/' ) );
@@ -113,6 +114,10 @@ class WPF_Constant_Contact_Admin {
 	public function maybe_oauth_complete() {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && $_GET['crm'] === $this->slug ) {
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
 
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
@@ -133,12 +138,11 @@ class WPF_Constant_Contact_Admin {
 			);
 
 			$response = wp_safe_remote_post( 'https://authz.constantcontact.com/oauth2/default/v1/token', $params );
+			$response = WPF_CRM_Base::parse_oauth_token_response( $response );
 
 			if ( is_wp_error( $response ) ) {
-				return false;
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 			}
-
-			$response = json_decode( wp_remote_retrieve_body( $response ) );
 
 			wp_fusion()->settings->set( "{$this->slug}_refresh_token", $response->refresh_token );
 			wp_fusion()->settings->set( "{$this->slug}_token", $response->access_token );
@@ -253,7 +257,10 @@ class WPF_Constant_Contact_Admin {
 	 */
 	public function test_connection() {
 
-		$access_token = $_POST[ "{$this->slug}_token" ];
+		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
+
+		$access_token = isset( $_POST[ "{$this->slug}_token" ] ) ? sanitize_text_field( wp_unslash( $_POST[ "{$this->slug}_token" ] ) ) : '';
 
 		$connection = $this->crm->connect( $access_token, true );
 
@@ -265,12 +272,13 @@ class WPF_Constant_Contact_Admin {
 		} else {
 
 			// Save the API credentials.
-			$options                          = wp_fusion()->settings->get_all();
-			$options[ "{$this->slug}_token" ] = $access_token;
-			$options['crm']                   = $this->slug;
-			$options['connection_configured'] = true;
+			$options = array(
+				"{$this->slug}_token"   => $access_token,
+				'crm'                   => $this->slug,
+				'connection_configured' => true,
+			);
 
-			wp_fusion()->settings->set_all( $options );
+			wp_fusion()->settings->set_multiple( $options );
 
 			wp_send_json_success();
 

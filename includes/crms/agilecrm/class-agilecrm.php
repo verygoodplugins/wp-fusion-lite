@@ -112,7 +112,7 @@ class WPF_AgileCRM {
 		$domain = wpf_get_option( 'agile_domain' );
 
 		if ( wpf_is_user_logged_in() ) {
-			$user  = get_userdata( wpf_get_current_user_id() );
+			$user  = wpf_get_current_user();
 			$email = $user->user_email;
 		}
 

@@ -867,8 +867,8 @@ class WPF_Omnisend {
 	 * @since  3.42.8
 	 * @since  3.48.2 Uses the contact tags endpoint unless the legacy API is in use.
 	 *
-	 * @param  array $tags       A numeric array of tags to remove from the contact.
-	 * @param  int   $contact_id The contact ID to remove the tags from.
+	 * @param  array  $tags       A numeric array of tags to remove from the contact.
+	 * @param  string $contact_id The contact ID to remove the tags from.
 	 * @return bool|WP_Error Either true, or a WP_Error if the API call failed.
 	 */
 	public function remove_tags( $tags, $contact_id ) {
@@ -1023,6 +1023,70 @@ class WPF_Omnisend {
 	}
 
 	/**
+	 * Prepares the email address for an update that doesn't include a subscription status.
+	 *
+	 * The v2026-03-15 API rejects the whole update if an email is sent without a
+	 * status. The status is only known in Omnisend, so load the contact, leave out an
+	 * unchanged email, and send a new one with the status the contact already has.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $contact_id   The contact ID.
+	 * @param array  $contact_data The formatted contact payload.
+	 * @return array|WP_Error The payload, or an error if the contact couldn't be loaded.
+	 */
+	private function prepare_email_update( $contact_id, $contact_data ) {
+
+		if ( $this->is_legacy_api() || empty( $contact_data['email'] ) || ! is_string( $contact_data['email'] ) || ! empty( $contact_data['identifiers'] ) ) {
+			return $contact_data;
+		}
+
+		$email    = trim( $contact_data['email'] );
+		$response = wp_remote_get( $this->url . 'contacts/' . $contact_id, $this->get_params() );
+
+		if ( is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$contact = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		if ( empty( $contact['id'] ) ) {
+			return new WP_Error( 'error', __( 'Unable to read the contact\'s email subscription status from Omnisend.', 'wp-fusion-lite' ) );
+		}
+
+		$channel     = array( 'status' => 'nonSubscribed' ); // If the contact doesn't have an email yet.
+		$identifiers = isset( $contact['identifiers'] ) && is_array( $contact['identifiers'] ) ? $contact['identifiers'] : array();
+
+		foreach ( $identifiers as $identifier ) {
+
+			if ( ! isset( $identifier['type'], $identifier['id'] ) || 'email' !== $identifier['type'] ) {
+				continue;
+			}
+
+			if ( 0 === strcasecmp( $identifier['id'], $email ) ) {
+				unset( $contact_data['email'] );
+				return $contact_data;
+			}
+
+			if ( ! empty( $identifier['channels']['email']['status'] ) ) {
+				$channel = array_intersect_key( $identifier['channels']['email'], array_flip( array( 'status', 'statusChangedAt' ) ) );
+			}
+		}
+
+		$contact_data['identifiers'] = array(
+			array(
+				'type'     => 'email',
+				'id'       => $email,
+				'channels' => array(
+					'email' => $channel,
+				),
+			),
+		);
+
+		return $contact_data;
+	}
+
+	/**
 	 * Adds a new contact.
 	 *
 	 * @since 3.42.8
@@ -1072,14 +1136,25 @@ class WPF_Omnisend {
 	 *
 	 * @since 3.42.8
 	 *
-	 * @param int   $contact_id   The ID of the contact to update.
-	 * @param array $contact_data An associative array of contact fields and field values.
+	 * @param string $contact_id   The ID of the contact to update.
+	 * @param array  $contact_data An associative array of contact fields and field values.
 	 * @return bool|WP_Error Error if the API call failed.
 	 */
 	public function update_contact( $contact_id, $contact_data ) {
 
 		// Format contact data (handles identifiers if emailStatus is set).
 		$contact_data = $this->format_contact_payload( $contact_data );
+		$has_email    = ! empty( $contact_data['email'] );
+		$contact_data = $this->prepare_email_update( $contact_id, $contact_data );
+
+		if ( is_wp_error( $contact_data ) ) {
+			return $contact_data;
+		}
+
+		if ( $has_email && empty( $contact_data ) ) {
+			return true; // The email was the only field, and it hasn't changed.
+		}
+
 		$contact_data = $this->normalize_contact_request( $contact_data );
 
 		$params           = $this->get_params();

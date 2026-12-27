@@ -271,7 +271,8 @@ class WPF_{CRM}_Admin {
 
     // register_connection_settings() — API key fields or OAuth button.
     // add_default_fields() — Load {crm}-fields.php for default field mappings.
-    // test_connection() — AJAX handler, calls $this->crm->connect( $credentials, true ).
+    // test_connection() — AJAX handler. Must start with check_ajax_referer( 'wpf_settings_nonce' );
+    // and WPF_CRM_Base::require_manage_options(); then calls $this->crm->connect( $credentials, true ).
     // show_field_header_begin() — Output CRM config section wrapper.
 }
 ```
@@ -313,6 +314,10 @@ if ( 401 === $response_code ) {
     }
 }
 ```
+
+Pass every answer from a token endpoint through `WPF_CRM_Base::parse_oauth_token_response()` before saving
+anything. It returns a WP_Error for a rejected code, a web page, or a missing token. If the address of the CRM
+comes from the request, pass its hosts to `verify_oauth_return()`, and read it back with `check_saved_url()`.
 
 ## Pagination Pattern
 

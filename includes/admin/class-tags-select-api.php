@@ -239,7 +239,11 @@ if ( ! class_exists( 'WPF_Tags_Select_API' ) ) {
 		 * @return void
 		 */
 		public function update_available_tags( \WP_REST_Request $request ): void {
-			$tag = $request->get_param( 'tag_name' );
+			$tag = wpf_sanitize_new_tag_name( $request->get_param( 'tag_name' ) );
+
+			if ( is_wp_error( $tag ) ) {
+				wp_send_json_error( $tag, 400 );
+			}
 
 			if ( empty( $tag ) ) {
 				wp_send_json_error(

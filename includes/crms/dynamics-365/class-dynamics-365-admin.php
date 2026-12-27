@@ -81,9 +81,10 @@ class WPF_Dynamics_365_Admin {
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
 
 		$args = array(
-			'redirect' => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=dynamics-365' ),
-			'rest_url' => wpf_get_option( 'dynamics_365_rest_url', 'unknown' ),
-			'action'   => 'wpf_get_dynamics_token',
+			'redirect'  => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=dynamics-365' ),
+			'rest_url'  => wpf_get_option( 'dynamics_365_rest_url', 'unknown' ),
+			'action'    => 'wpf_get_dynamics_token',
+			'wpf_state' => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, 'https://wpfusion.com/oauth/' ) );
@@ -99,8 +100,14 @@ class WPF_Dynamics_365_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && $this->slug == $_GET['crm'] ) {
 
-			$code     = sanitize_text_field( $_GET['code'] );
-			$resource = esc_url_raw( urldecode( $_GET['rest_url'] ) );
+			$resource = isset( $_GET['rest_url'] ) ? esc_url_raw( urldecode( wp_unslash( $_GET['rest_url'] ) ) ) : '';
+			$resource = set_url_scheme( $resource, 'https' ); // The connect button also accepts http://.
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name, $resource, array( '.dynamics.com' ) ) ) {
+				return;
+			}
+
+			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
 			$params = array(
 				'headers' => array(
@@ -118,22 +125,10 @@ class WPF_Dynamics_365_Admin {
 			);
 
 			$response = wp_remote_post( 'https://login.microsoftonline.com/common/oauth2/token/', $params );
+			$response = $this->crm->parse_token_response( $response );
 
 			if ( is_wp_error( $response ) ) {
-				return $response;
-			}
-
-			$response = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( isset( $response->error ) ) {
-
-				$message = $this->crm->is_expired_secret_error( $response )
-					? $this->crm->get_expired_secret_message()
-					: 'Error requesting authorization code: ' . ( ! empty( $response->error_description ) ? $response->error_description : $response->error );
-
-				wp_fusion()->admin_notices->add_notice( $message );
-				wpf_log( 'error', 0, $message );
-				return false;
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 			}
 
 			// Generate long term token.
@@ -142,22 +137,10 @@ class WPF_Dynamics_365_Admin {
 			$params['body']['grant_type']    = 'refresh_token';
 
 			$response = wp_remote_post( 'https://login.microsoftonline.com/common/oauth2/token/', $params );
+			$response = $this->crm->parse_token_response( $response );
 
 			if ( is_wp_error( $response ) ) {
-				return $response;
-			}
-
-			$response = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( isset( $response->error ) ) {
-
-				if ( $this->crm->is_expired_secret_error( $response ) ) {
-					$message = $this->crm->get_expired_secret_message();
-				} else {
-					$message = ! empty( $response->error_description ) ? $response->error_description : $response->error;
-				}
-
-				return new WP_Error( 'error', $message );
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $response );
 			}
 
 			$options = array(
@@ -362,10 +345,17 @@ class WPF_Dynamics_365_Admin {
 	 */
 	public function test_connection() {
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$url           = isset( $_POST['dynamics_365_rest_url'] ) ? sanitize_text_field( wp_unslash( $_POST['dynamics_365_rest_url'] ) ) : false;
 		$access_token  = isset( $_POST['dynamics_365_access_token'] ) ? sanitize_text_field( wp_unslash( $_POST['dynamics_365_access_token'] ) ) : false;
 		$refresh_token = isset( $_POST['dynamics_365_refresh_token'] ) ? sanitize_text_field( wp_unslash( $_POST['dynamics_365_refresh_token'] ) ) : false;
+
+		$url = set_url_scheme( (string) $url, 'https' );
+
+		if ( ! empty( $url ) && ! WPF_CRM_Base::is_allowed_url( $url, array( '.dynamics.com' ), $this->slug ) ) {
+			wp_send_json_error( __( 'The CRM URL must end with dynamics.com.', 'wp-fusion-lite' ) );
+		}
 
 		$connection = $this->crm->connect( $access_token, $refresh_token, true );
 

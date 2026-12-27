@@ -100,7 +100,6 @@ class WPF_Settings {
 		add_action( 'wp_ajax_sync_tags', array( $this, 'sync_tags' ) );
 		add_action( 'wp_ajax_add_tags_api', array( $this, 'add_tag' ) );
 		add_action( 'wp_ajax_sync_custom_fields', array( $this, 'sync_custom_fields' ) );
-		add_action( 'wp_ajax_import_users', array( $this, 'import_users' ) );
 		add_action( 'wp_ajax_delete_import_group', array( $this, 'delete_import_group' ) );
 
 		// Setup scripts and initialize.
@@ -115,6 +114,7 @@ class WPF_Settings {
 
 		add_filter( 'wpf_initialize_options', array( $this, 'initialize_options' ) );
 		add_action( 'wpf_enqueue_scripts', array( $this, 'enqueue_scripts' ) );
+		add_action( 'wpf_settings_notices', array( $this, 'show_access_key_notice' ) );
 
 		// Resetting options.
 		add_action( 'wpf_resetting_options', array( $this, 'reset_additional' ) );
@@ -1008,8 +1008,18 @@ class WPF_Settings {
 			wp_send_json_error( new WP_Error( 'error', __( 'Tag name is empty!.', 'wp-fusion-lite' ) ) );
 		}
 
-		$tag_name = trim( sanitize_text_field( wp_unslash( $_POST['tag']['id'] ) ) );
-		$tag_id   = wp_fusion()->crm->add_tag( $tag_name );
+		$tag_name = wpf_sanitize_new_tag_name( wp_unslash( $_POST['tag']['id'] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by wpf_sanitize_new_tag_name().
+
+		if ( is_wp_error( $tag_name ) ) {
+			wp_send_json_error( $tag_name );
+		}
+
+		// Nothing is left of a name that was only markup.
+		if ( '' === $tag_name ) {
+			wp_send_json_error( new WP_Error( 'error', __( 'Tag name is empty!.', 'wp-fusion-lite' ) ) );
+		}
+
+		$tag_id = wp_fusion()->crm->add_tag( $tag_name );
 
 		if ( is_wp_error( $tag_id ) ) {
 			wp_send_json_error( $tag_id );
@@ -1109,6 +1119,11 @@ class WPF_Settings {
 	public function delete_import_group() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+
+		// On multisite only network admins have delete_users, but users are just removed from the site.
+		if ( ! current_user_can( 'manage_options' ) || ! current_user_can( is_multisite() ? 'remove_users' : 'delete_users' ) ) {
+			wp_send_json_error( __( 'You do not have permission to perform this action.', 'wp-fusion-lite' ), 403 );
+		}
 
 		if ( ! isset( $_POST['group_id'] ) ) {
 			die();
@@ -1373,7 +1388,12 @@ class WPF_Settings {
 	public function edd_activate( $license_key = false ) {
 
 		if ( wp_doing_ajax() ) {
+
 			check_ajax_referer( 'wpf_settings_nonce' );
+
+			if ( ! current_user_can( 'manage_options' ) ) {
+				wp_send_json_error( __( 'You do not have permission to perform this action.', 'wp-fusion-lite' ), 403 );
+			}
 		}
 
 		if ( empty( $license_key ) && isset( $_POST['key'] ) ) {
@@ -1515,6 +1535,10 @@ class WPF_Settings {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
 
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( __( 'You do not have permission to perform this action.', 'wp-fusion-lite' ), 403 );
+		}
+
 		if ( isset( $_POST['key'] ) ) {
 			$license_key = trim( sanitize_key( wp_unslash( $_POST['key'] ) ) );
 		} else {
@@ -1563,6 +1587,10 @@ class WPF_Settings {
 	 * @since 3.37.8
 	 */
 	public function maybe_activate_site() {
+
+		if ( wp_doing_ajax() ) {
+			return; // admin_init also runs on AJAX requests, and edd_activate() would stop them for not having its nonce.
+		}
 
 		if ( ( empty( $this->get( 'license_status' ) ) || 'site_inactive' === $this->get( 'license_status' ) ) && defined( 'WPF_LICENSE_KEY' ) ) {
 			$this->edd_activate( WPF_LICENSE_KEY );
@@ -1660,7 +1688,7 @@ class WPF_Settings {
 
 		// Access Key.
 		if ( empty( $options['access_key'] ) ) {
-			$options['access_key'] = substr( md5( microtime() . wp_rand() ), 0, 8 );
+			$options['access_key'] = bin2hex( random_bytes( 16 ) );
 		}
 
 		if ( empty( $options['site_url'] ) ) {
@@ -2451,6 +2479,7 @@ class WPF_Settings {
 
 		$settings['export_settings'] = array(
 			'title'   => __( 'Export Settings', 'wp-fusion-lite' ),
+			'desc'    => __( 'The file includes your CRM credentials, license key and webhook access key. Remove them before you send it to anyone.', 'wp-fusion-lite' ),
 			'type'    => 'export_settings',
 			'section' => 'advanced',
 		);
@@ -2833,6 +2862,46 @@ class WPF_Settings {
 
 		echo '</table><div id="connection-output"></div>';
 		echo '</div>'; // close CRM div.
+	}
+
+	/**
+	 * Suggests replacing a short webhook access key.
+	 *
+	 * New keys have 32 characters, but sites set up before that keep the one they have, because
+	 * replacing it stops their existing webhooks.
+	 *
+	 * @since 3.48.4
+	 */
+	public function show_access_key_notice() {
+
+		$screen = get_current_screen();
+
+		// The hook also runs on the users and orders lists.
+		if ( ! $screen || 'settings_page_wpf-settings' !== $screen->id || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		$key = $this->get( 'access_key' );
+
+		if ( ! wp_fusion()->is_full_version() || ! is_string( $key ) || '' === $key || strlen( $key ) >= 16 || $this->get( 'dismissed_wpf-short-access-key' ) ) {
+			return;
+		}
+
+		// These hide the Access Key field, so the key can't be replaced on the settings page.
+		if ( in_array( $this->get( 'crm' ), array( 'autopilot', 'copper', 'zerobscrm' ), true ) ) {
+			return;
+		}
+
+		$message  = '<strong>' . __( 'Your webhook access key is short, so it\'s easier to guess.', 'wp-fusion-lite' ) . '</strong> ';
+		$message .= __( 'To replace it, clear the <strong>Access Key</strong> field on the General Settings tab and save. WP Fusion will generate a longer one. The old key stops working right away, so copy the new one into any webhooks and ThriveCart success URLs that use it.', 'wp-fusion-lite' );
+
+		// WP Fusion registers these webhooks itself, with the key that was saved before.
+		if ( in_array( $this->get( 'crm' ), array( 'convertkit', 'kit', 'mailerlite', 'pipedrive' ), true ) ) {
+			/* translators: %s: CRM name */
+			$message .= ' ' . sprintf( __( 'WP Fusion added its own webhooks to %s. To update those, clear the webhook settings next to the access key and save, then set them again and save.', 'wp-fusion-lite' ), wp_fusion()->crm->name );
+		}
+
+		echo '<div id="wpf-short-access-key-notice" data-notice="wpf-short-access-key" class="notice notice-warning wpf-notice is-dismissible"><p>' . wp_kses_post( $message ) . '</p></div>';
 	}
 
 	/**
@@ -3647,15 +3716,15 @@ class WPF_Settings {
 
 			echo '<div class="notice notice-inline">';
 			echo '<pre>';
-			print_r( $this->options );
+			echo esc_textarea( wpf_print_r( $this->options, true ) );
 			echo '</pre>';
 			echo '<pre>';
 			echo 'Taxonomy Rules:<br />';
-			print_r( get_option( 'wpf_taxonomy_rules' ) );
+			echo esc_textarea( wpf_print_r( get_option( 'wpf_taxonomy_rules' ), true ) );
 			echo '</pre>';
 			echo '<pre>';
 			echo 'Import Groups:<br />';
-			print_r( get_option( 'wpf_import_groups' ) );
+			echo esc_textarea( wpf_print_r( get_option( 'wpf_import_groups' ), true ) );
 			echo '</pre>';
 			echo '</div>';
 		}
@@ -3753,6 +3822,9 @@ class WPF_Settings {
 		// Add the additional options.
 		$settings['crm_fields'] = get_option( 'wpf_crm_fields' );
 
+		// The ThriveCart secret word is never printed.
+		unset( $settings['thrivecart_secret'] );
+
 		// Remove API credentials if using OAuth.
 		if ( wp_fusion()->crm->supports( 'refresh_token' ) ) {
 			unset( $settings['crm'] );
@@ -3820,7 +3892,13 @@ class WPF_Settings {
 		// Set enclosure to double quotes and escape character to handle multi-line fields.
 		while ( ( $data = fgetcsv( $handle, 0, ',', '"', '\\' ) ) !== false ) {
 			if ( isset( $data[0] ) && isset( $data[1] ) ) {
-				$settings[ trim( $data[0] ) ] = maybe_unserialize( trim( $data[1] ) );
+
+				$value = wpf_safe_unserialize( trim( $data[1] ) );
+
+				// Settings are never objects, so skip anything that's still serialized.
+				if ( ! is_string( $value ) || ! is_serialized( $value ) ) {
+					$settings[ trim( $data[0] ) ] = $value;
+				}
 			}
 		}
 
@@ -3828,7 +3906,7 @@ class WPF_Settings {
 
 		// Handle special options.
 		if ( isset( $settings['crm_fields'] ) ) {
-			update_option( 'wpf_crm_fields', $settings['crm_fields'] );
+			$this->set( 'crm_fields', $settings['crm_fields'] );
 			unset( $settings['crm_fields'] );
 		}
 

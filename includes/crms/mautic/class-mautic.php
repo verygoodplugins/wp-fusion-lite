@@ -371,15 +371,16 @@ class WPF_Mautic {
 
 		$response = wp_safe_remote_post( $url, $params );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
+		$body_json = WPF_CRM_Base::parse_oauth_token_response( $response );
+
+		if ( is_wp_error( $body_json ) ) {
+			return $body_json;
 		}
 
-		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
 		$this->get_params( null, null, null, $body_json->access_token );
 
 		wp_fusion()->settings->set( "{$this->slug}_token", $body_json->access_token );
-		wp_fusion()->settings->set( "{$this->slug}_refresh_token", $body_json->refresh_token );
+		wp_fusion()->settings->set( "{$this->slug}_refresh_token", $body_json->refresh_token ? $body_json->refresh_token : $refresh_token );
 
 		return $body_json->access_token;
 	}

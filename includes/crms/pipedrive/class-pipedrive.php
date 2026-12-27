@@ -299,15 +299,15 @@ class WPF_Pipedrive {
 
 		$response = wp_remote_post( $this->auth_url, $params );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
-		}
+		$body_json = WPF_CRM_Base::parse_oauth_token_response( $response, array( 'api_domain' ) );
 
-		$body_json = json_decode( wp_remote_retrieve_body( $response ) );
+		if ( is_wp_error( $body_json ) ) {
+			return $body_json;
+		}
 
 		wp_fusion()->settings->set( "{$this->slug}_token", $body_json->access_token );
 		wp_fusion()->settings->set( "{$this->slug}_api_domain", $body_json->api_domain );
-		wp_fusion()->settings->set( "{$this->slug}_refresh_token", $body_json->refresh_token );
+		wp_fusion()->settings->set( "{$this->slug}_refresh_token", $body_json->refresh_token ? $body_json->refresh_token : $refresh_token );
 
 		return $body_json->access_token;
 	}

@@ -59,8 +59,9 @@ class WPF_Drift_Admin {
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
 
 		$args = array(
-			'redirect' => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings' ),
-			'action'   => "wpf_get_{$this->slug}_token",
+			'redirect'  => rawurlencode( $admin_url . 'options-general.php?page=wpf-settings' ),
+			'action'    => "wpf_get_{$this->slug}_token",
+			'wpf_state' => wp_create_nonce( 'wpf_oauth_' . $this->slug ),
 		);
 
 		return apply_filters( "wpf_{$this->slug}_auth_url", add_query_arg( $args, 'https://wpfusion.com/oauth/' ) );
@@ -75,6 +76,10 @@ class WPF_Drift_Admin {
 	public function maybe_oauth_complete() {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['state'] ) && $_GET['state'] == 'wpfdrift' ) {
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
 
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
@@ -93,14 +98,10 @@ class WPF_Drift_Admin {
 
 			$response = wp_safe_remote_post( 'https://driftapi.com/oauth2/token', $params );
 
-			if ( is_wp_error( $response ) ) {
-				return false;
-			}
+			$body = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-			$body = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( isset( $body->error ) ) {
-				return false;
+			if ( is_wp_error( $body ) ) {
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $body );
 			}
 
 			wp_fusion()->settings->set( 'drift_token', $body->access_token );
@@ -231,6 +232,7 @@ class WPF_Drift_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_token  = isset( $_POST['drift_token'] ) ? sanitize_text_field( wp_unslash( $_POST['drift_token'] ) ) : false;
 		$refresh_token = isset( $_POST['drift_refresh_token'] ) ? sanitize_text_field( wp_unslash( $_POST['drift_refresh_token'] ) ) : false;

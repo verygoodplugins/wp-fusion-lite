@@ -667,16 +667,6 @@ class WP_Fusion_Options {
 			wp_enqueue_script( 'thickbox' );
 			wp_enqueue_script( 'jquery-ui-core' );
 			wp_enqueue_script( 'jquery-ui-sortable' );
-
-			// Add filters for media upload.
-			add_filter( 'media_upload_gallery', array( &$this, 'insert_images' ) );
-			add_filter( 'media_upload_library', array( &$this, 'insert_images' ) );
-			add_filter( 'media_upload_image', array( &$this, 'insert_images' ) );
-			// Delete all attachments when delete custom post type.
-			add_action( 'wp_ajax_at_delete_file', array( &$this, 'delete_file' ) );
-			add_action( 'wp_ajax_at_reorder_images', array( &$this, 'reorder_images' ) );
-			// Delete file via Ajax
-			add_action( 'wp_ajax_at_delete_mupload', array( $this, 'wp_ajax_delete_image' ) );
 		}
 
 		// Enqueue any custom scripts and styles

@@ -159,6 +159,7 @@ class WPF_KlickTipp_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$username = sanitize_text_field( $_POST['klicktipp_user'] );
 		$password = sanitize_text_field( $_POST['klicktipp_pass'] );

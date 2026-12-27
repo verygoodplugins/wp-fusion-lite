@@ -278,7 +278,7 @@ class WPF_FluentCRM_REST {
 		}
 
 		$request  = $this->url . '/subscribers';
-		$response = wp_safe_remote_get( $request, $this->params );
+		$response = wp_remote_get( $request, $this->params );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;

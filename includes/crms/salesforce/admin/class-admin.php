@@ -70,7 +70,7 @@ class WPF_Salesforce_Admin {
 
 			$new_settings['salesforce_header']['desc']  = '<table class="form-table"><tr>';
 			$new_settings['salesforce_header']['desc'] .= '<th scope="row"><label>' . esc_html__( 'Authorize', 'wp-fusion-lite' ) . '</label></th>';
-			$new_settings['salesforce_header']['desc'] .= '<td><a id="dynamics-auth-btn" class="button button-primary" href="' . esc_url( $this->crm->get_oauth_url() ) . '">' . sprintf( esc_html__( 'Authorize with %s', 'wp-fusion-lite' ), $this->name ) . '</a><br />';
+			$new_settings['salesforce_header']['desc'] .= '<td><a id="dynamics-auth-btn" class="button button-primary" href="' . esc_url( $this->crm->get_oauth_url( wp_create_nonce( 'wpf_oauth_' . $this->slug ) ) ) . '">' . sprintf( esc_html__( 'Authorize with %s', 'wp-fusion-lite' ), $this->name ) . '</a><br />';
 			$new_settings['salesforce_header']['desc'] .= '<span class="description">' . sprintf( esc_html__( 'You\'ll be taken to %s to authorize WP Fusion and generate access keys for this site.', 'wp-fusion-lite' ), $this->name ) . '</td>';
 			$new_settings['salesforce_header']['desc'] .= '</tr></table>';
 
@@ -150,7 +150,7 @@ class WPF_Salesforce_Admin {
 				'input_disabled' => true,
 				'class'          => 'api_key',
 				'post_fields'    => array( 'sf_access_token', 'sf_refresh_token', 'sf_instance_url' ),
-				'desc'           => '<a href="' . esc_url( $this->crm->get_oauth_url() ) . '">' . sprintf( esc_html__( 'Re-authorize with %s', 'wp-fusion-lite' ), $this->crm->name ) . '</a>. ',
+				'desc'           => '<a href="' . esc_url( $this->crm->get_oauth_url( wp_create_nonce( 'wpf_oauth_' . $this->slug ) ) ) . '">' . sprintf( esc_html__( 'Re-authorize with %s', 'wp-fusion-lite' ), $this->crm->name ) . '</a>. ',
 			);
 
 			$new_settings['sf_refresh_token']['desc'] .= __( 'To avoid having to repeatedly re-authorize, make sure the WP Fusion app is <a href="https://wpfusion.com/documentation/installation-guides/how-to-connect-salesforce-to-wordpress/#complete-installation" target="_blank">completely installed</a>.', 'wp-fusion-lite' );
@@ -289,6 +289,10 @@ class WPF_Salesforce_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && 'salesforce' === $_GET['crm'] ) {
 
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
+
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
 			$params = array(
@@ -305,18 +309,10 @@ class WPF_Salesforce_Admin {
 
 			$response = wp_safe_remote_post( $url, $params );
 
-			if ( is_wp_error( $response ) ) {
-				wp_fusion()->admin_notices->add_notice( 'Error requesting authorization code: ' . $response->get_error_message() );
-				wpf_log( 'error', 0, 'Error requesting authorization code: ' . $response->get_error_message() );
-				return false;
-			}
+			$body = WPF_CRM_Base::parse_oauth_token_response( $response, array( 'id', 'instance_url' ) );
 
-			$body = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( isset( $body->error ) ) {
-				wp_fusion()->admin_notices->add_notice( 'Error requesting authorization code: ' . $body->error . ' - ' . $body->error_description );
-				wpf_log( 'error', 0, 'Error requesting authorization code: ' . $body->error . ' - ' . $body->error_description );
-				return false;
+			if ( is_wp_error( $body ) ) {
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $body );
 			}
 
 			wp_fusion()->settings->set( 'sf_id', $body->id );
@@ -355,6 +351,7 @@ class WPF_Salesforce_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$instance_url = sanitize_text_field( $_POST['sf_instance_url'] );
 		$access_token = sanitize_text_field( $_POST['sf_access_token'] );

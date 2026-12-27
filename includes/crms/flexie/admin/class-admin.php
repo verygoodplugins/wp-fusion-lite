@@ -154,6 +154,7 @@ class WPF_Flexie_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$flexie_url = isset( $_POST['flexie_url'] ) ? esc_url_raw( wp_unslash( $_POST['flexie_url'] ) ) : false;
 		$api_key    = isset( $_POST['flexie_key'] ) ? sanitize_text_field( wp_unslash( $_POST['flexie_key'] ) ) : false;

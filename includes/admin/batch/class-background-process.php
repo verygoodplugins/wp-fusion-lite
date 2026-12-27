@@ -851,6 +851,18 @@ if ( ! class_exists( 'WPF_Background_Process' ) ) {
 		}
 
 		/**
+		 * Whether an option name belongs to the queue.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param string $key The option name.
+		 * @return bool True if it's a queue key.
+		 */
+		private function is_queue_key( $key ) {
+			return 0 === strpos( $key, $this->identifier . '_' );
+		}
+
+		/**
 		 * Cancel the current process.
 		 *
 		 * @since 3.44.8
@@ -858,6 +870,10 @@ if ( ! class_exists( 'WPF_Background_Process' ) ) {
 		 * @param string $key The key.
 		 */
 		public function cancel( $key ) {
+
+			if ( ! $this->is_queue_key( $key ) ) {
+				return; // Don't write to any other option.
+			}
 
 			$status_key = $this->get_status_key( $key );
 
@@ -900,7 +916,7 @@ if ( ! class_exists( 'WPF_Background_Process' ) ) {
 		 */
 		public function cancel_process( $key ) {
 
-			if ( ! $this->is_queue_empty() ) {
+			if ( $this->is_queue_key( $key ) && ! $this->is_queue_empty() ) {
 
 				$this->delete( $key );
 				$this->clear_scheduled_event();

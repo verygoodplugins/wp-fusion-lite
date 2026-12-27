@@ -301,8 +301,7 @@ function wpf_render_crm_field_select( $setting, $meta_name, $field_id = false, $
 						}
 					}
 
-					$label = str_replace( '(', '<small>', $label ); // (read only) and (compound field)
-					$label = str_replace( ')', '</small>', $label );
+					$label = preg_replace( '/\(([^()]*)\)/', '<small>$1</small>', $label ); // (read only) and (compound field)
 
 					echo '<option ' . selected( $setting, $field, false ) . ' value="' . esc_attr( $field ) . '">' . esc_html( $label ) . '</option>';
 				}
@@ -314,8 +313,7 @@ function wpf_render_crm_field_select( $setting, $meta_name, $field_id = false, $
 				$field = $group_header;
 				$label = $fields;
 
-				$label = str_replace( '(', '<small>', $label ); // (read only) and (compound field)
-				$label = str_replace( ')', '</small>', $label );
+				$label = preg_replace( '/\(([^()]*)\)/', '<small>$1</small>', $label ); // (read only) and (compound field)
 
 				echo '<option ' . selected( $setting, $field, false ) . ' value="' . esc_attr( $field ) . '">' . esc_html( $label ) . '</option>';
 
@@ -454,7 +452,7 @@ function wpf_status_icon( $complete_data, $type = 'entry' ) {
 			if ( $complete_data['ec_complete'] ) {
 
 				if ( $complete_data['ec_invoice_id'] ) {
-					$tooltip .= '<br /><br />' . sprintf( __( 'It was processed by Enhanced Ecommerce with invoice ID #%s.', 'wp-fusion-lite' ), $complete_data['ec_invoice_id'] );
+					$tooltip .= '<br /><br />' . sprintf( __( 'It was processed by Enhanced Ecommerce with invoice ID #%s.', 'wp-fusion-lite' ), esc_html( $complete_data['ec_invoice_id'] ) );
 				} else {
 					$tooltip .= '<br /><br />' . __( 'It was processed by Enhanced Ecommerce.', 'wp-fusion-lite' );
 				}
@@ -476,8 +474,8 @@ function wpf_status_icon( $complete_data, $type = 'entry' ) {
 	}
 
 	if ( $url ) {
-		return '<a href="' . esc_url( $url ) . '" target="_blank"><i class="icon-wp-fusion wpf-tip wpf-tip-bottom ' . esc_attr( $class ) . '" data-tip="' . esc_attr( $tooltip ) . '"></i></a>';
+		return '<a href="' . esc_url( $url ) . '" target="_blank"><i class="icon-wp-fusion wpf-tip wpf-tip-bottom ' . esc_attr( $class ) . '" data-tip="' . wpf_tooltip_attr( $tooltip ) . '"></i></a>';
 	} else {
-		return '<i class="icon-wp-fusion wpf-tip wpf-tip-bottom ' . esc_attr( $class ) . '" data-tip="' . esc_attr( $tooltip ) . '"></i>';
+		return '<i class="icon-wp-fusion wpf-tip wpf-tip-bottom ' . esc_attr( $class ) . '" data-tip="' . wpf_tooltip_attr( $tooltip ) . '"></i>';
 	}
 }

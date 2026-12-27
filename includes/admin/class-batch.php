@@ -27,7 +27,7 @@ class WPF_Batch {
 		add_action( 'wpf_settings_notices', array( $this, 'batch_status_bar' ) );
 
 		// Global handlers.
-		add_action( 'wp_ajax_wpf_batch_init', array( $this, 'batch_init' ), 10, 2 );
+		add_action( 'wp_ajax_wpf_batch_init', array( $this, 'ajax_batch_init' ) );
 		add_action( 'wp_ajax_wpf_batch_status', array( $this, 'batch_status' ) );
 		add_action( 'wp_ajax_wpf_batch_cancel', array( $this, 'batch_cancel' ) );
 
@@ -85,7 +85,7 @@ class WPF_Batch {
 		if ( $screen && in_array( $screen->id, array( 'settings_page_wpf-settings', 'users', 'woocommerce_page_wc-orders', 'edit-shop_order', 'forms_page_gf_entries' ), true ) ) {
 			$localize_data = array(
 				'ajaxurl' => admin_url( 'admin-ajax.php' ),
-				'nonce'   => wp_create_nonce( 'wpf_settings_nonce' ),
+				'nonce'   => wp_create_nonce( 'wpf_batch_nonce' ), // Other roles can open these screens, so they don't get the settings nonce.
 				'strings' => array(
 					'batchErrorsEncountered'  => __( 'errors encountered. Check the logs for more details.', 'wp-fusion-lite' ),
 					'batchOperationComplete'  => sprintf(
@@ -218,7 +218,17 @@ class WPF_Batch {
 			$active = true;
 		}
 
-		if ( isset( $_GET['wpf-cancel-batch'] ) ) {
+		$can_cancel_all = isset( $_GET['wpf-cancel-batch'] ) && current_user_can( 'manage_options' );
+
+		if ( $can_cancel_all && ( empty( $_GET['_wpnonce'] ) || ! wp_verify_nonce( sanitize_key( $_GET['_wpnonce'] ), 'wpf_cancel_batch' ) ) ) {
+
+			// Ask first, so that opening a link can't cancel anything.
+			echo '<div class="notice notice-warning"><p>' . esc_html__( 'This will cancel every WP Fusion background operation.', 'wp-fusion-lite' ) . ' ';
+			echo '<a class="button" href="' . esc_url( wp_nonce_url( add_query_arg( 'wpf-cancel-batch', '1' ), 'wpf_cancel_batch' ) ) . '">' . esc_html__( 'Cancel all background operations', 'wp-fusion-lite' ) . '</a></p></div>';
+
+			return; // Showing the status would restart a stalled operation.
+
+		} elseif ( $can_cancel_all ) {
 
 			echo '<pre>Cancelled:<br/>';
 			print_r( $keys );
@@ -270,29 +280,156 @@ class WPF_Batch {
 	}
 
 	/**
-	 * Initialize batch process and return count of objects to be processed.
+	 * Gets every operation that can be started, including the user import.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return array The operations.
+	 */
+	private function get_operations() {
+
+		$operations = $this->get_export_options();
+
+		// This one we'll hardcode since it doesn't show up in the usual list.
+		$operations['import_users'] = array(
+			'label' => 'Import users',
+			'title' => 'Contacts',
+		);
+
+		return $operations;
+	}
+
+	/**
+	 * Checks the nonce on the batch AJAX requests.
+	 *
+	 * The settings page can also send its own nonce.
+	 *
+	 * @since 3.48.4
+	 */
+	private function verify_ajax_nonce() {
+
+		if ( ! check_ajax_referer( 'wpf_batch_nonce', false, false ) ) {
+			check_ajax_referer( 'wpf_settings_nonce' );
+		}
+	}
+
+	/**
+	 * Whether the current user can process Gravity Forms entries.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @return bool Whether they can edit entries.
+	 */
+	private function current_user_can_edit_entries() {
+
+		return class_exists( 'GFCommon' ) && GFCommon::current_user_can_any( 'gravityforms_edit_entries' );
+	}
+
+	/**
+	 * Whether the current user can sync another user from the Users screen.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int $user_id The user ID.
+	 * @return bool Whether they can sync the user.
+	 */
+	private function current_user_can_sync_user( $user_id ) {
+
+		if ( ! current_user_can( 'list_users' ) ) {
+			return false;
+		}
+
+		if ( current_user_can( 'edit_user', $user_id ) ) {
+			return true;
+		}
+
+		// On multisite only network admins can edit users, so let shop managers sync the site's customers and members.
+		return is_multisite() && is_user_member_of_blog( $user_id ) && ! user_can( $user_id, 'edit_posts' );
+	}
+
+	/**
+	 * Gets the records that someone who isn't an administrator can process.
+	 *
+	 * These are the bulk actions on the Users and Gravity Forms Entries screens.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param string $hook       The operation.
+	 * @param array  $object_ids The requested record IDs.
+	 * @return array The permitted record IDs.
+	 */
+	private function get_permitted_object_ids( $hook, $object_ids ) {
+
+		$permitted = array();
+
+		if ( in_array( $hook, array( 'users_sync', 'users_meta', 'pull_users_meta' ), true ) ) {
+			$permitted = array_values( array_filter( array_map( 'absint', $object_ids ), array( $this, 'current_user_can_sync_user' ) ) );
+		} elseif ( 'gravity_forms' === $hook && $this->current_user_can_edit_entries() ) {
+			$permitted = $object_ids;
+		}
+
+		/**
+		 * Filters the records that someone who isn't an administrator can process.
+		 *
+		 * @since 3.48.4
+		 *
+		 * @param array  $permitted  The permitted record IDs.
+		 * @param string $hook       The operation.
+		 * @param array  $object_ids The requested record IDs.
+		 */
+		return apply_filters( 'wpf_batch_permitted_object_ids', $permitted, $hook, $object_ids );
+	}
+
+	/**
+	 * Starts a batch operation from the settings page or a list screen.
+	 *
+	 * @since 3.48.4
+	 */
+	public function ajax_batch_init() {
+
+		$this->verify_ajax_nonce();
+
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Verified above.
+		$hook       = isset( $_POST['hook'] ) ? sanitize_key( $_POST['hook'] ) : '';
+		$args       = isset( $_POST['args'] ) && is_array( $_POST['args'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['args'] ) ) : array();
+		$object_ids = isset( $_POST['object_ids'] ) && is_array( $_POST['object_ids'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['object_ids'] ) ) : array();
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		if ( ! array_key_exists( $hook, $this->get_operations() ) ) {
+			wp_send_json_error( __( 'This is not a valid background operation.', 'wp-fusion-lite' ), 400 );
+		}
+
+		$can_manage = current_user_can( 'manage_options' );
+
+		if ( ! $can_manage ) {
+			$args       = array(); // Only administrators can change how an operation runs.
+			$object_ids = $this->get_permitted_object_ids( $hook, $object_ids );
+		}
+
+		if ( ( ! $can_manage && empty( $object_ids ) ) || ( 'import_users' === $hook && ! current_user_can( 'promote_users' ) ) ) {
+			wp_send_json_error( __( 'You do not have permission to run this operation on the selected records.', 'wp-fusion-lite' ), 403 );
+		}
+
+		if ( ! empty( $object_ids ) ) {
+			$args['object_ids'] = $object_ids;
+		}
+
+		wp_send_json_success( $this->batch_init( $hook, $args ) );
+	}
+
+	/**
+	 * Initialize batch process and return the objects to be processed.
 	 *
 	 * @since 3.0
-	 * @return int Count
+	 * @since 3.48.4 No longer reads the request, see ajax_batch_init().
+	 *
+	 * @param string|bool $hook The operation.
+	 * @param array       $args The arguments. Pass object_ids to process specific records.
+	 * @return array|bool The objects, or false if there are none.
 	 */
 	public function batch_init( $hook = false, $args = array() ) {
 
-		if ( wp_doing_ajax() ) {
-			check_ajax_referer( 'wpf_settings_nonce' );
-		}
-
-		if ( isset( $_POST['hook'] ) ) {
-			$hook = sanitize_key( $_POST['hook'] );
-		}
-
-		if ( isset( $_POST['args'] ) && is_array( $_POST['args'] ) ) {
-			$args = array_map( 'sanitize_text_field', wp_unslash( $_POST['args'] ) );
-		}
-
-		if ( ! empty( $_POST['object_ids'] ) && is_array( $_POST['object_ids'] ) ) {
-			// Allow passing specific records, for example via the Users or Orders screens.
-			$objects = array_map( 'sanitize_text_field', wp_unslash( $_POST['object_ids'] ) );
-		} elseif ( isset( $args['object_ids'] ) && is_array( $args['object_ids'] ) ) {
+		if ( isset( $args['object_ids'] ) && is_array( $args['object_ids'] ) ) {
 			// Allow passing specific records, for example via the Users or Orders screens.
 			$objects = array_map( 'sanitize_text_field', $args['object_ids'] );
 			unset( $args['object_ids'] );
@@ -306,23 +443,12 @@ class WPF_Batch {
 		$args = apply_filters( 'wpf_batch_args', $args, $objects );
 
 		if ( empty( $objects ) ) {
-
-			if ( wp_doing_ajax() ) {
-				wp_send_json_success( $objects );
-			} else {
-				return false;
-			}
+			return false;
 		}
 
 		reset( $objects ); // fix the pointer in cases where objects might have been removed by the filter.
 
-		$operations = $this->get_export_options();
-
-		// This one we'll hardcode since it doesn't show up in the usual list.
-		$operations['import_users'] = array(
-			'label' => 'Import users',
-			'title' => 'Contacts',
-		);
+		$operations = $this->get_operations();
 
 		wpf_log(
 			'info',
@@ -370,10 +496,20 @@ class WPF_Batch {
 
 		$this->process->save()->dispatch();
 
-		if ( wp_doing_ajax() ) {
-			wp_send_json_success( $objects );
-		} else {
-			return $objects;
+		return $objects;
+	}
+
+	/**
+	 * Stops the request unless the user works on a screen that shows the status bar.
+	 *
+	 * @since 3.48.4
+	 */
+	private function verify_status_request() {
+
+		$this->verify_ajax_nonce();
+
+		if ( ! current_user_can( 'manage_options' ) && ! current_user_can( 'list_users' ) && ! current_user_can( 'edit_shop_orders' ) && ! $this->current_user_can_edit_entries() ) {
+			wp_send_json_error( null, 403 );
 		}
 	}
 
@@ -384,12 +520,12 @@ class WPF_Batch {
 	 */
 	public function batch_status() {
 
-		check_ajax_referer( 'wpf_settings_nonce' );
+		$this->verify_status_request();
 
 		$key = false;
 
-		if ( isset( $_POST['key'] ) ) {
-			$key = sanitize_key( $_POST['key'] );
+		if ( isset( $_POST['key'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified above.
+			$key = sanitize_key( $_POST['key'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified above.
 		} else {
 
 			$keys = $this->process->get_keys();
@@ -419,22 +555,21 @@ class WPF_Batch {
 	 */
 	public function batch_cancel() {
 
-		check_ajax_referer( 'wpf_settings_nonce' );
+		$this->verify_status_request();
 
-		if ( isset( $_POST['key'] ) ) {
+		$keys = $this->process->get_keys();
 
-			$key = sanitize_key( $_POST['key'] );
+		if ( isset( $_POST['key'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified above.
 
-		} else {
+			$key = sanitize_key( $_POST['key'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified above.
 
-			$keys = $this->process->get_keys();
+		} elseif ( ! empty( $keys ) ) {
 
-			if ( ! empty( $keys ) ) {
-				$key = $keys[0];
-			}
+			$key = $keys[0];
+
 		}
 
-		if ( ! empty( $key ) ) {
+		if ( ! empty( $key ) && in_array( $key, $keys, true ) ) {
 
 			// We'll set this in the DB and then the background worker will pick up on it on the next operation.
 
@@ -599,6 +734,8 @@ class WPF_Batch {
 	 */
 	public function import_users_step( $contact_id, $args = array() ) {
 
+		$was_safe_import = ! empty( $GLOBALS['wpf_webhook_safe_import'] );
+
 		if ( ! empty( $args['wpf_webhook_safe_import'] ) && class_exists( 'WPF_API' ) && WPF_API::instance() ) {
 			$args                               = WPF_API::instance()->complete_deferred_safe_import_snapshot( $args, $contact_id );
 			$GLOBALS['wpf_webhook_safe_import'] = true;
@@ -622,6 +759,10 @@ class WPF_Batch {
 
 		if ( ! empty( $args['wpf_webhook_safe_import'] ) ) {
 			do_action( 'wpf_webhook_safe_import_complete', $user_id, $args );
+		}
+
+		if ( ! $was_safe_import ) {
+			unset( $GLOBALS['wpf_webhook_safe_import'] ); // The next item in the queue might not be from a webhook.
 		}
 
 		if ( ! is_wp_error( $user_id ) && isset( $args['import_id'] ) ) {
@@ -666,6 +807,8 @@ class WPF_Batch {
 	 * @return void
 	 */
 	public function users_tags_sync_step( $user_id, $args = array() ) {
+
+		$args = $this->maybe_add_safe_webhook_snapshot( $user_id, $args );
 
 		wp_fusion()->user->get_tags( $user_id, true, false );
 
@@ -775,6 +918,8 @@ class WPF_Batch {
 	 */
 	public function pull_users_meta_step( $user_id, $args = array() ) {
 
+		$args = $this->maybe_add_safe_webhook_snapshot( $user_id, $args );
+
 		$enable_safe_import_context = ! empty( $args['wpf_webhook_safe_update'] )
 			&& empty( $GLOBALS['wpf_webhook_safe_import'] );
 
@@ -791,6 +936,34 @@ class WPF_Batch {
 		}
 
 		$this->maybe_complete_safe_webhook_update( $user_id, $args, 'batch meta pull' );
+	}
+
+	/**
+	 * Records a user's roles and tags before a webhook-safe update, if that wasn't done when it was queued.
+	 *
+	 * Needed for api.php, which doesn't load users. Without the snapshot, the
+	 * rollback would take away the roles that staff already had.
+	 *
+	 * @since 3.48.4
+	 *
+	 * @param int   $user_id The user ID.
+	 * @param array $args    The args for the batch step.
+	 * @return array The args.
+	 */
+	private function maybe_add_safe_webhook_snapshot( $user_id, $args ) {
+
+		if ( empty( $args['wpf_webhook_safe_update'] ) || isset( $args['wpf_previous_roles'] ) ) {
+			return $args;
+		}
+
+		$user = get_userdata( $user_id );
+
+		if ( $user ) {
+			$args['wpf_previous_roles'] = (array) $user->roles;
+			$args['wpf_tags_before']    = wp_fusion()->user->get_tags( $user_id );
+		}
+
+		return $args;
 	}
 
 	/**

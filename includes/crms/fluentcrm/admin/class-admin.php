@@ -222,6 +222,7 @@ class WPF_FluentCRM_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 		if ( ! defined( 'FLUENTCRM' ) ) {
 			wp_send_json_error( 'FluentCRM does not exist' );
 		}

@@ -3,8 +3,8 @@ Contributors: verygoodplugins
 Tags: crm, marketing automation, sync, integration, membership
 Requires at least: 4.6
 Requires PHP: 7.4
-Tested up to: 7.1.5
-Stable tag: 3.48.3
+Tested up to: 7.2
+Stable tag: 3.48.4
 License: GPLv3 or later
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 Source Code: https://github.com/verygoodplugins/wp-fusion-lite
@@ -214,6 +214,25 @@ The source code and build files for WP Fusion Lite are available on [GitHub](htt
 Of course, see our [Frequently Asked Questions](https://wpfusion.com/documentation/).
 
 == Changelog ==
+
+= 3.48.4 - 12/27/2026 =
+* This is a security release. It fixes the issues reported through Wordfence and Patchstack, and many more we found in our own audit. Please update as soon as you can. A few settings behave differently afterwards, and those are listed first
+* Changed - Auto-login links and links with ?cid= now need Allow URL Login to be enabled. Active auto-login sessions end once after updating, and the visitor's link starts a new one
+* Changed - The CRM can no longer change the email address or password of administrators, Editors, and similar accounts. Administrator-level roles are never assigned by the CRM
+* Changed - Form fields named Role, Roles, Capabilities, or Lists are no longer synced from a registration or profile form
+* Changed - Tag settings on categories and other terms are only saved from their own edit form, so Quick Edit no longer clears them
+* Changed - The [user_meta] shortcode no longer shows fields that look like credentials, and limits which private fields Authors and Contributors can display. A field with a name like season_pass can be allowed with the wpf_is_restricted_user_field filter
+* Fixed logged-in users being able to raise their own role through a synced role field (CVE-2026-152987). Reported by Wordfence
+* Fixed stored cross-site scripting through tag names (CVE-2026-149130). Names with < and > such as "Score < 5" still work. Reported by Wordfence
+* Fixed stored cross-site scripting in the activity logs and other admin screens from synced values such as the first name (CVE-2026-157886). Reported by Wordfence
+* Fixed restricted content showing outside of its page. The REST API, post RSS feeds, comments, and oEmbed data now follow your restrictions. Titles and excerpts you typed yourself still show, automatic excerpts don't
+* Fixed permission checks for connecting, syncing, and resetting a CRM, and for background operations and OAuth connections
+* Fixed passwords and API keys being saved in the activity logs. New entries are masked, and existing entries are cleaned up in the background after updating. Entries from before the update can't be retried. To be sure nothing is left from an older version, flush the logs
+* Fixed synced values being cut off after a < on WordPress 7.2
+* Fixed HubSpot connections for the new date-based OAuth endpoint. Connected sites refresh once on update, and don't need to reconnect
+* Fixed Omnisend rejecting contact updates that included the email address, since 3.48.2. The contact's subscription status isn't changed by the update
+* Fixed the FluentCRM (REST API) connection test reporting success with missing credentials
+* Known limitation - Lists of posts can still show restricted content: an automatic excerpt, or the whole post if your theme lists full posts. Turn on Filter Queries in the WP Fusion settings to hide restricted posts from lists. A fix is planned for a later release
 
 = 3.48.3 - 11/19/2026 =
 * Fixed a cross-site request on the apply tags and remove tags endpoints (CVE-2026-27356). A request now needs the WP Fusion nonce, or an Origin or Referer header from this site. A posted referer field is ignored. Existing on-site JavaScript snippets keep working, including on cached pages. Reported by Patchstack
@@ -534,41 +553,3 @@ Of course, see our [Frequently Asked Questions](https://wpfusion.com/documentati
 * Fixed - Removed `@abstract` docblock comment from `WPF_Background_Process` class, since it is not an abstract class, and this was causing validation errors on some servers
 * Developers: Added `instructions.md` and `./.cursor/rules` files to aid in development with Cursor IDE
 * Developers: Added `addOrderNote()` method to the Infusionsoft integration for adding order notes to orders
-
-= 3.44.27 - 2/17/2025 =
-* Improved error handling with Klaviyo - if an invalid field is passed, it will be removed from the request body and the request will be retried once
-* Fixed errors with auto-login
-* Fixed Secure Block for Gutenberg not working inside of a column block
-* Fixed php errors when syncing custom fields to Klaviyo
-* Developers: Added `wpf_infusionsoft_query_args` filter to allow overriding the default query arguments for the Infusionsoft contact ID lookup
-
-= 3.44.26 - 2/11/2025 =
-* Added (beta) support for authorizing HighLevel at the agency level, and switching between sub-locations within WP Fusion
-* Improved - Added WP Fusion status column to the Event Tickets attendees list
-* Improved - The KlickTipp integration now uses the WordPress HTTP API instead of the KlickTipp SDK, for improved logging and error handling
-* Improved - The KlickTipp integration will now return an error message during setup if the account or account user does not have access to the API
-* Improved performance of the WP Fusion tags select component in the block editor
-* Improved - If the Klaviyo API returns a `duplicate_profile` error during a contact update for a WordPress user, the correct contact ID will now be saved to the user's record in WordPress
-* Improved - If the Klaviyo API returns a `not_found` error during a contact update for a WordPress user, WP Fusion will attempt to look up the contact ID again by email address and retry the request if a match is found
-* Fixed restricted posts without redirects appearing as password protected if they had comments
-* Fixed: Moved the CRM initialization to `init` priority 1, so it runs before other init actions.
-* Developers: Updated the Klaviyo API version to the latest v2025-01-15
-* Developers: Added function `wpf_get_name_from_full_name()` to split a full name into first and last name components
-
-= 3.44.25 - 2/3/2025 =
-* Added support for [retrying failed API calls in the logs](https://wpfusion.com/documentation/getting-started/activity-logs/#retrying-api-calls)
-* Added support for syncing dates and dates with times to Klaviyo
-* Improved - The "A valid URL was not provided." HTTP response was not properly logging the request URI since it was being escaped by `esc_url_raw()`. The request URI is now being sanitized with `sanitize_text_field()`
-* Improved - WP Fusion will no longer update a user's cached tags if they visit an auto-login link.
-* Improved - With FluentCRM, if a 404 error is encountered while updating a contact or applying tags, WP Fusion will attempt to look up the contact ID again by email address and retry the request if a match is found
-* Fixed fatal errors in the Klick Tipp integration
-* Developers: Added `./cursor/rules` file for Cursor IDE
-* Developers: The [Secure Block for Gutenberg](https://wpfusion.com/documentation/page-builders/gutenberg/) has been updated to `apiVersion 3.0`
-* Developers: The REST API integrations for FluentCRM, Groundhogg, and FunnelKit will now only use `wp_safe_remote_get()` for the initial connection, rather than all API calls. This helps avoid some legitimate requests occasionally failing `wp_http_validate_url()`
-
-= 3.44.24 - 1/27/2025 =
-* Fixed bugs with the CRM field select dropdown
-* Fixed fatal error in the Groundhogg integration in PHP 8.2 when syncing array formatted data
-* Updated EngageBay integration to new API endpoint at https://api.engagebay.com/
-* Developers: Removed the deprecation notice for the `wp_fusion\secure_blocks_for_gutenberg\API` class until we've had time to update all our addons to the new API endpoint
-* Developers: Tested for WordPress 6.8

@@ -68,11 +68,16 @@ class WPF_Lead_Source_Tracking {
 	/**
 	 * Gets the leadsource variables for tracking and syncing.
 	 *
+	 * Visitors choose the values, so fields that control an account can't be registered.
+	 *
 	 * @since  3.37.25
+	 * @since  3.48.4   Account fields are removed.
 	 *
 	 * @return array The leadsource variables.
 	 */
 	public function get_leadsource_vars() {
+
+		global $wpdb;
 
 		$leadsource_vars = array(
 			'leadsource',
@@ -85,7 +90,40 @@ class WPF_Lead_Source_Tracking {
 			'fbclid',
 		);
 
-		return apply_filters( 'wpf_leadsource_vars', $leadsource_vars );
+		$leadsource_vars = (array) apply_filters( 'wpf_leadsource_vars', $leadsource_vars );
+
+		return array_diff( $leadsource_vars, array( 'role', 'roles', 'capabilities', 'wp_capabilities', $wpdb->get_blog_prefix() . 'capabilities', 'lists', 'user_email', 'user_pass' ) );
+	}
+
+	/**
+	 * Gets the tracking data from a cookie.
+	 *
+	 * Visitors can put anything in the cookies, so any other keys are left out.
+	 *
+	 * @since  3.48.4
+	 *
+	 * @param  string $cookie_name The cookie name.
+	 * @return array  The tracking data.
+	 */
+	private function get_cookie_data( $cookie_name ) {
+
+		if ( empty( $_COOKIE[ $cookie_name ] ) ) {
+			return array();
+		}
+
+		$data = wp_unslash( $_COOKIE[ $cookie_name ] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized below.
+
+		if ( ! is_array( $data ) ) {
+			$data = wp_unslash( json_decode( $data, true ) ); // New 3.40.43 format.
+		}
+
+		if ( ! is_array( $data ) ) {
+			return array();
+		}
+
+		$keys = array_merge( $this->get_leadsource_vars(), array( 'original_ref', 'landing_page', 'current_page' ) );
+
+		return array_map( 'sanitize_text_field', array_intersect_key( $data, array_flip( $keys ) ) );
 	}
 
 	/**
@@ -102,12 +140,7 @@ class WPF_Lead_Source_Tracking {
 
 		$leadsource_cookie_name = $this->get_leadsource_cookie_name();
 		$ref_cookie_name        = $this->get_referral_cookie_name();
-
-		if ( ! empty( $_COOKIE[ $leadsource_cookie_name ] ) && ! is_array( $_COOKIE[ $leadsource_cookie_name ] ) ) {
-			$cookie_data = (array) json_decode( wp_unslash( $_COOKIE[ $leadsource_cookie_name ] ), true );
-		} else {
-			$cookie_data = array();
-		}
+		$cookie_data            = $this->get_cookie_data( $leadsource_cookie_name );
 
 		foreach ( $this->get_leadsource_vars() as $var ) {
 
@@ -151,38 +184,13 @@ class WPF_Lead_Source_Tracking {
 	 */
 	public function merge_lead_source( array $args = array() ): array {
 
-		$lead_source_data = array();
+		$lead_source_data = array_merge(
+			$this->get_cookie_data( $this->get_leadsource_cookie_name() ),
+			$this->get_cookie_data( $this->get_referral_cookie_name() )
+		);
 
-		$leadsource_cookie_name = $this->get_leadsource_cookie_name();
-		$ref_cookie_name        = $this->get_referral_cookie_name();
-
-		$cookies = $_COOKIE;
-
-		if ( ! empty( $cookies[ $leadsource_cookie_name ] ) ) {
-
-			if ( ! is_array( $cookies[ $leadsource_cookie_name ] ) ) {
-				// New 3.40.43 format.
-				$cookies[ $leadsource_cookie_name ] = json_decode( wp_unslash( $cookies[ $leadsource_cookie_name ] ), true );
-			}
-
-			if ( ! empty( $cookies[ $leadsource_cookie_name ] ) ) {
-				$data             = array_map( 'sanitize_text_field', wp_unslash( $cookies[ $leadsource_cookie_name ] ) );
-				$lead_source_data = array_merge( $lead_source_data, $data );
-			}
-		}
-
-		if ( ! empty( $cookies[ $ref_cookie_name ] ) ) {
-
-			if ( ! is_array( $cookies[ $ref_cookie_name ] ) ) {
-				// New 3.40.43 format.
-				$cookies[ $ref_cookie_name ] = json_decode( wp_unslash( $cookies[ $ref_cookie_name ] ), true );
-			}
-
-			if ( ! empty( $cookies[ $ref_cookie_name ] ) ) {
-				$data             = array_map( 'sanitize_text_field', wp_unslash( $cookies[ $ref_cookie_name ] ) );
-				$lead_source_data = array_merge( $lead_source_data, $data );
-			}
-		}
+		// Visitors can put any field in their cookies.
+		$lead_source_data = wp_fusion()->user->remove_role_fields( $lead_source_data, wpf_get_current_user_id() );
 
 		if ( wpf_is_field_active( 'current_page' ) ) {
 			if ( isset( $_REQUEST['referrer'] ) ) {

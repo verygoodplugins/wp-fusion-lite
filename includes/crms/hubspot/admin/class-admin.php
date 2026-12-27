@@ -103,34 +103,26 @@ class WPF_HubSpot_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && $_GET['crm'] == 'hubspot' ) {
 
+			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+				return;
+			}
+
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
 
-			$params = array(
-				'user-agent' => 'WP Fusion; ' . home_url(),
-				'headers'    => array(
-					'Content-Type' => 'application/x-www-form-urlencoded',
-				),
-				'body'       => array(
+			$response = $this->crm->request_oauth_token(
+				array(
 					'grant_type'    => 'authorization_code',
 					'client_id'     => $this->crm->client_id,
 					'client_secret' => $this->crm->client_secret,
 					'redirect_uri'  => apply_filters( 'wpf_hubspot_redirect_uri', 'https://wpfusion.com/oauth/?action=wpf_get_hubspot_token' ),
 					'code'          => $code,
-				),
+				)
 			);
 
-			$response = wp_safe_remote_post( 'https://api.hubapi.com/oauth/v1/token', $params );
+			$body = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-			if ( is_wp_error( $response ) ) {
-				return false;
-			}
-
-			$body = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( ! isset( $body->access_token ) ) {
-
-				wpf_log( 'error', 0, 'Error requesting access token: <pre>' . print_r( $body, true ) . '</pre>' );
-				return false;
+			if ( is_wp_error( $body ) ) {
+				return WPF_CRM_Base::oauth_return_failed( $this->name, $body );
 
 			} else {
 
@@ -164,7 +156,7 @@ class WPF_HubSpot_Admin {
 
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // auth URL must be HTTPs, even if the site isn't.
 
-		$auth_url = 'https://wpfusion.com/oauth/?redirect=' . urlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=hubspot' ) . '&action=wpf_get_hubspot_token&client_id=' . $this->crm->client_id;
+		$auth_url = 'https://wpfusion.com/oauth/?redirect=' . urlencode( $admin_url . 'options-general.php?page=wpf-settings&crm=hubspot' ) . '&action=wpf_get_hubspot_token&client_id=' . $this->crm->client_id . '&wpf_state=' . wp_create_nonce( 'wpf_oauth_' . $this->slug );
 		$auth_url = apply_filters( 'wpf_hubspot_auth_url', $auth_url );
 
 		if ( empty( $options['hubspot_token'] ) && ! isset( $_GET['code'] ) ) {
@@ -322,6 +314,7 @@ class WPF_HubSpot_Admin {
 	public function test_connection() {
 
 		check_ajax_referer( 'wpf_settings_nonce' );
+		WPF_CRM_Base::require_manage_options();
 
 		$access_token  = sanitize_text_field( wp_unslash( $_POST['hubspot_token'] ) );
 		$refresh_token = sanitize_text_field( wp_unslash( $_POST['hubspot_refresh_token'] ) );
