@@ -619,6 +619,10 @@ class WPF_Salesforce {
 				return new WP_Error( 'error', __( 'Error refreshing access token: another request is still refreshing it.', 'wp-fusion-lite' ) );
 			}
 
+			if ( 'DPoP' === $tokens['token_type'] && ! $this->dpop->is_supported() ) {
+				return new WP_Error( 'error', __( 'Error refreshing access token: your server is missing the PHP OpenSSL extension, which your Salesforce connection uses. Please ask your host to enable it.', 'wp-fusion-lite' ) );
+			}
+
 			$nonce = $tokens['nonce'];
 
 			$body = $this->request_token(
@@ -634,6 +638,13 @@ class WPF_Salesforce {
 
 			if ( is_wp_error( $body ) ) {
 				return new WP_Error( 'error', 'Error refreshing access token: ' . $body->get_error_message() );
+			}
+
+			$current = $this->tokens->read_fresh();
+
+			// An administrator reset or reconnected Salesforce while it was answering.
+			if ( ! $current || $current['access_token'] !== $tokens['access_token'] ) {
+				return new WP_Error( 'error', __( 'Error refreshing access token: the Salesforce connection was changed in the meantime.', 'wp-fusion-lite' ) );
 			}
 
 			$refresh_token = $body->refresh_token ? $body->refresh_token : $tokens['refresh_token'];
