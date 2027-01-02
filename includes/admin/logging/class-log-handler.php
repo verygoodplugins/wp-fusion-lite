@@ -985,6 +985,9 @@ class WPF_Log_Handler {
 			return false;
 		}
 
+		// A DPoP proof only works once. A new one is added when the request is sent.
+		unset( $request['args']['headers']['DPoP'] );
+
 		return WPF_Log_Masker::has_mask( array( $request['url'], array_diff_key( $request['args'], array( 'headers' => true ) ) ) ) ? false : $request;
 	}
 

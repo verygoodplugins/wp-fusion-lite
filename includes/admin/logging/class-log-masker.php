@@ -55,6 +55,7 @@ class WPF_Log_Masker {
 		'*secret',
 		'*token',
 		'code_verifier',
+		'dpop',
 	);
 
 	/**

@@ -86,6 +86,22 @@ class WPF_Salesforce {
 	public $auth_url;
 
 	/**
+	 * Token storage for migrated connections.
+	 *
+	 * @since 3.48.5
+	 * @var WPF_Salesforce_Tokens
+	 */
+	public $tokens;
+
+	/**
+	 * DPoP proofs for migrated connections.
+	 *
+	 * @since 3.48.5
+	 * @var WPF_Salesforce_DPoP
+	 */
+	public $dpop;
+
+	/**
 	 * Get things started
 	 *
 	 * @access  public
@@ -106,6 +122,14 @@ class WPF_Salesforce {
 		}
 
 		add_filter( 'http_response', array( $this, 'handle_http_response' ), 50, 3 ); // up here so it can run when testing the connection.
+
+		require_once __DIR__ . '/class-salesforce-tokens.php';
+		require_once __DIR__ . '/class-salesforce-dpop.php';
+
+		$this->tokens = new WPF_Salesforce_Tokens();
+		$this->dpop   = new WPF_Salesforce_DPoP( $this->tokens );
+
+		add_action( 'wpf_resetting_options', array( $this, 'delete_connection_data' ) );
 
 		// Set up admin options
 		if ( is_admin() ) {
@@ -348,6 +372,96 @@ class WPF_Salesforce {
 	}
 
 	/**
+	 * Whether the site uses the new connection: PKCE, token rotation and DPoP.
+	 *
+	 * A connected site keeps the old connection until someone clicks Migrate.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @return bool
+	 */
+	public function is_migrated() {
+
+		$migrated = ! empty( $this->tokens->get() ) || ! wpf_get_option( 'sf_access_token' );
+
+		/**
+		 * Filters whether the site uses the new Salesforce connection.
+		 *
+		 * @since 3.48.5
+		 *
+		 * @param bool $migrated Whether the site has migrated.
+		 */
+		return apply_filters( 'wpf_salesforce_is_migrated', $migrated );
+	}
+
+	/**
+	 * Gets the type of the access token.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @return string DPoP or Bearer.
+	 */
+	private function get_token_type() {
+
+		$tokens = $this->tokens->get();
+
+		return $tokens && $this->is_migrated() ? $tokens['token_type'] : 'Bearer';
+	}
+
+	/**
+	 * Gets the PKCE code verifier. It's reused until a connection succeeds.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @return string
+	 */
+	public function get_code_verifier() {
+
+		$verifier = get_option( 'wpf_salesforce_code_verifier' );
+
+		if ( empty( $verifier ) ) {
+			$verifier = WPF_Salesforce_DPoP::base64url( random_bytes( 32 ) );
+			update_option( 'wpf_salesforce_code_verifier', $verifier, false );
+		}
+
+		return $verifier;
+	}
+
+	/**
+	 * Adds the PKCE challenge and the DPoP key thumbprint to the authorize URL.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param array $args The URL arguments.
+	 * @return array
+	 */
+	private function add_security_args( $args ) {
+
+		$args['code_challenge']        = WPF_Salesforce_DPoP::base64url( hash( 'sha256', $this->get_code_verifier(), true ) );
+		$args['code_challenge_method'] = 'S256';
+
+		if ( $this->dpop->is_supported() ) {
+			$args['dpop_jkt'] = $this->dpop->get_thumbprint();
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Deletes the tokens and keys when the connection is reset.
+	 *
+	 * @since 3.48.5
+	 */
+	public function delete_connection_data() {
+
+		$this->tokens->delete();
+		$this->dpop->delete_key();
+
+		delete_option( 'wpf_salesforce_code_verifier' );
+		delete_transient( 'wpf_salesforce_migrate_dismissed' );
+	}
+
+	/**
 	 * Gets the OAuth URL for the initial connection.
 	 *
 	 * If we're using the WP Fusion app, send the request through wpfusion.com,
@@ -355,11 +469,13 @@ class WPF_Salesforce {
 	 *
 	 * @since  3.38.20
 	 * @since  3.48.4 Added the $state parameter.
+	 * @since  3.48.5 Added the $migrate parameter.
 	 *
-	 * @param  string $state Optional. A nonce that shows who started the connection.
+	 * @param  string $state   Optional. A nonce that shows who started the connection.
+	 * @param  bool   $migrate Optional. Whether this is a migration to the new connection.
 	 * @return string The URL.
 	 */
-	public function get_oauth_url( $state = '' ) {
+	public function get_oauth_url( $state = '', $migrate = false ) {
 
 		$url       = apply_filters( 'wpf_salesforce_auth_url', 'https://login.salesforce.com/services/oauth2/token' );
 		$admin_url = str_replace( 'http://', 'https://', get_admin_url() ); // must be HTTPS for the redirect to work.
@@ -371,6 +487,12 @@ class WPF_Salesforce {
 
 		if ( $state ) {
 			$args['wpf_state'] = $state;
+		}
+
+		$is_wpf_app = in_array( $url, array( 'https://login.salesforce.com/services/oauth2/token', 'https://test.salesforce.com/services/oauth2/token' ), true );
+
+		if ( $is_wpf_app && ( $migrate || $this->is_migrated() ) ) {
+			$args = $this->add_security_args( $args );
 		}
 
 		if ( 'https://login.salesforce.com/services/oauth2/token' === $url ) {
@@ -394,13 +516,209 @@ class WPF_Salesforce {
 	}
 
 	/**
+	 * Sends a request to the token endpoint of a migrated connection.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param array  $body     The request body.
+	 * @param bool   $signed   Whether to sign the request with a DPoP proof.
+	 * @param string $nonce    The DPoP nonce. Replaced if Salesforce sends a new one.
+	 * @param array  $required Optional. Properties that the answer must have.
+	 * @return object|WP_Error The decoded answer.
+	 */
+	public function request_token( $body, $signed, &$nonce = '', $required = array() ) {
+
+		$url         = apply_filters( 'wpf_salesforce_auth_url', 'https://login.salesforce.com/services/oauth2/token' );
+		$is_refresh  = 'refresh_token' === $body['grant_type'];
+		$nonce_retry = true;
+		$retry       = $is_refresh;
+
+		// Prevent the error handling looping on itself.
+		remove_filter( 'http_response', array( $this, 'handle_http_response' ), 50 );
+
+		while ( true ) {
+
+			$args = array(
+				'user-agent'         => 'WP Fusion; ' . home_url(),
+				'timeout'            => 15, // Short enough that a retry reaches Salesforce while it still accepts the same refresh token.
+				'body'               => $body,
+				'headers'            => array(),
+				'reject_unsafe_urls' => ! $is_refresh,
+				'wpf_retry'          => true, // The automatic retry would send the same proof again.
+			);
+
+			if ( $signed ) {
+				$args['headers']['DPoP'] = $this->dpop->create_proof( 'POST', $url, $nonce );
+			}
+
+			$response = wp_remote_post( $url, $args );
+			$answer   = json_decode( wp_remote_retrieve_body( $response ) );
+			$error    = isset( $answer->error ) && is_string( $answer->error ) ? $answer->error : '';
+
+			if ( wp_remote_retrieve_header( $response, 'dpop-nonce' ) ) {
+				$nonce = (string) wp_remote_retrieve_header( $response, 'dpop-nonce' );
+			}
+
+			if ( $signed && $nonce_retry && 'use_dpop_nonce' === $error ) {
+				$nonce_retry = false;
+			} elseif ( isset( $body['code_verifier'], $answer->error_description ) && 'unexpected code verifier' === $answer->error_description ) {
+				// The challenge never reached Salesforce, for example through an older wpfusion.com helper.
+				unset( $body['code_verifier'] );
+			} elseif ( $retry && ( is_wp_error( $response ) || 'concurrent_request' === $error ) ) {
+				$retry = false;
+			} else {
+				break;
+			}
+		}
+
+		add_filter( 'http_response', array( $this, 'handle_http_response' ), 50, 3 );
+
+		$result = WPF_CRM_Base::parse_oauth_token_response( $response, $required );
+
+		if ( is_wp_error( $result ) && $signed ) {
+
+			$date = strtotime( (string) wp_remote_retrieve_header( $response, 'date' ) );
+			$skew = $date ? abs( time() - $date ) : 0;
+
+			if ( $skew > MINUTE_IN_SECONDS ) {
+				// translators: %1$s is the error message, %2$d is a number of seconds.
+				return new WP_Error( 'error', sprintf( __( '%1$s (The server clock is off by %2$d seconds, which stops the connection from working.)', 'wp-fusion-lite' ), $result->get_error_message(), $skew ) );
+			}
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Refreshes the access token of a migrated connection. The refresh token is replaced each time.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param string $failed_token The access token that Salesforce rejected.
+	 * @return string|WP_Error Access token or error.
+	 */
+	private function refresh_rotating_token( $failed_token ) {
+
+		if ( wpf_is_staging_mode() ) {
+			return new WP_Error( 'error', __( 'The Salesforce access token was not refreshed, because WP Fusion is in staging mode.', 'wp-fusion-lite' ) );
+		}
+
+		$locked = $this->tokens->lock();
+
+		try {
+
+			$tokens = $this->tokens->read_fresh();
+
+			// Another request refreshed it while we were waiting.
+			if ( $failed_token && $tokens && $failed_token !== $tokens['access_token'] ) {
+				$this->get_params( $tokens['access_token'] );
+				return $tokens['access_token'];
+			}
+
+			if ( ! $locked || ! $tokens ) {
+				return new WP_Error( 'error', __( 'Error refreshing access token: another request is still refreshing it.', 'wp-fusion-lite' ) );
+			}
+
+			if ( 'DPoP' === $tokens['token_type'] && ! $this->dpop->is_supported() ) {
+				return new WP_Error( 'error', __( 'Error refreshing access token: your server is missing the PHP OpenSSL extension, which your Salesforce connection uses. Please ask your host to enable it.', 'wp-fusion-lite' ) );
+			}
+
+			$nonce = $tokens['nonce'];
+
+			$body = $this->request_token(
+				array(
+					'grant_type'    => 'refresh_token',
+					'client_id'     => $this->client_id,
+					'client_secret' => $this->client_secret,
+					'refresh_token' => $tokens['refresh_token'],
+				),
+				'DPoP' === $tokens['token_type'],
+				$nonce
+			);
+
+			if ( is_wp_error( $body ) ) {
+				return new WP_Error( 'error', 'Error refreshing access token: ' . $body->get_error_message() );
+			}
+
+			$current = $this->tokens->read_fresh();
+
+			// An administrator reset or reconnected Salesforce while it was answering.
+			if ( ! $current || $current['access_token'] !== $tokens['access_token'] ) {
+				return new WP_Error( 'error', __( 'Error refreshing access token: the Salesforce connection was changed in the meantime.', 'wp-fusion-lite' ) );
+			}
+
+			$refresh_token = $body->refresh_token ? $body->refresh_token : $tokens['refresh_token'];
+
+			$this->tokens->save( $body->access_token, $refresh_token, $tokens['token_type'], $nonce );
+			$this->get_params( $body->access_token );
+
+			return $body->access_token;
+
+		} finally {
+
+			if ( $locked ) {
+				$this->tokens->unlock();
+			}
+		}
+	}
+
+	/**
+	 * Whether Salesforce rejected the access token, or the proof sent with it.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param mixed $body The decoded response body.
+	 * @return bool
+	 */
+	private function is_rejected_token( $body ) {
+
+		if ( ! is_array( $body ) || empty( $body[0]->errorCode ) ) {
+			return false;
+		}
+
+		return 'INVALID_AUTH_HEADER' === $body[0]->errorCode || ( 'INVALID_SESSION_ID' === $body[0]->errorCode && false !== strpos( $body[0]->message, 'expired' ) );
+	}
+
+	/**
+	 * Refreshes the token and sends a failed request again, once.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param array  $args The request arguments.
+	 * @param string $url  The request URL.
+	 * @return array|WP_Error The response.
+	 */
+	private function retry_with_new_token( $args, $url ) {
+
+		$parts        = explode( ' ', $args['headers']['Authorization'] );
+		$access_token = $this->refresh_token( end( $parts ) );
+
+		if ( is_wp_error( $access_token ) ) {
+			return $access_token;
+		}
+
+		$args['headers']['Authorization'] = $this->get_token_type() . ' ' . $access_token;
+		$args['wpf_sf_refreshed']         = true;
+
+		unset( $args['headers']['DPoP'] );
+
+		return wp_remote_request( $url, $args );
+	}
+
+	/**
 	 * Refresh an access token from a refresh token
 	 *
 	 * @since  3.38.17
+	 * @since  3.48.5 Added the $failed_token parameter.
 	 *
+	 * @param  string $failed_token Optional. The access token that Salesforce rejected.
 	 * @return string|WP_Error Access token or error.
 	 */
-	public function refresh_token() {
+	public function refresh_token( $failed_token = '' ) {
+
+		if ( $this->tokens->get() && $this->is_migrated() ) {
+			return $this->refresh_rotating_token( $failed_token );
+		}
 
 		$refresh_token = wpf_get_option( 'sf_refresh_token' );
 
@@ -425,23 +743,20 @@ class WPF_Salesforce {
 
 			add_filter( 'http_response', array( $this, 'handle_http_response' ), 50, 3 );
 
-			if ( is_wp_error( $response ) ) {
-				return new WP_Error( 'error', 'Error refreshing access token: ' . $response->get_error_message() );
-			}
+			$body = WPF_CRM_Base::parse_oauth_token_response( $response );
 
-			$body = json_decode( wp_remote_retrieve_body( $response ) );
-
-			if ( isset( $body->error ) ) {
-				return new WP_Error( 'error', 'Error refreshing access token: ' . $body->error_description );
-			}
-
-			if ( empty( $body->access_token ) ) {
-				return new WP_Error( 'error', 'Unknown error refreshing access token: <pre>' . print_r( $body, true ) . '</pre>' );
+			if ( is_wp_error( $body ) ) {
+				return new WP_Error( 'error', 'Error refreshing access token: ' . $body->get_error_message() );
 			}
 
 			$this->get_params( $body->access_token );
 
 			wp_fusion()->settings->set( 'sf_access_token', $body->access_token );
+
+			// Salesforce can replace the refresh token, which retires the old one.
+			if ( $body->refresh_token ) {
+				wp_fusion()->settings->set( 'sf_refresh_token', $body->refresh_token );
+			}
 
 			return $body->access_token;
 
@@ -481,6 +796,39 @@ class WPF_Salesforce {
 	}
 
 	/**
+	 * Puts the body of an error response in the usual format.
+	 *
+	 * The API sends a list of errors, each with a code and a message. A proxy or
+	 * the login server can send something else, or nothing at all.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param mixed $body The decoded response body.
+	 * @return array A list with at least one error.
+	 */
+	private function normalize_errors( $body ) {
+
+		$error   = is_array( $body ) ? reset( $body ) : $body;
+		$error   = is_object( $error ) ? get_object_vars( $error ) : array();
+		$code    = isset( $error['errorCode'] ) && is_string( $error['errorCode'] ) ? $error['errorCode'] : '';
+		$message = '';
+
+		foreach ( array( 'message', 'error_description', 'error' ) as $key ) {
+			if ( ! empty( $error[ $key ] ) && is_string( $error[ $key ] ) ) {
+				$message = $error[ $key ];
+				break;
+			}
+		}
+
+		return array(
+			(object) array(
+				'errorCode' => $code,
+				'message'   => $message,
+			),
+		);
+	}
+
+	/**
 	 * Check HTTP Response for errors and return WP_Error if found
 	 *
 	 * @access public
@@ -493,8 +841,16 @@ class WPF_Salesforce {
 			$response_code    = wp_remote_retrieve_response_code( $response );
 			$response_message = wp_remote_retrieve_response_message( $response );
 			$body             = json_decode( wp_remote_retrieve_body( $response ) );
+			$body             = (int) $response_code >= 400 ? $this->normalize_errors( $body ) : $body;
 
-			if ( 401 === $response_code && 'INVALID_SESSION_ID' === $body[0]->errorCode ) {
+			if ( 401 === $response_code && $this->tokens->get() && $this->is_migrated() && $this->is_rejected_token( $body ) ) {
+
+				if ( empty( $args['wpf_sf_refreshed'] ) ) {
+					$response = $this->retry_with_new_token( $args, $url );
+				} else {
+					$response = new WP_Error( 403, 'Invalid API credentials: ' . $body[0]->message );
+				}
+			} elseif ( 401 === $response_code && 'INVALID_SESSION_ID' === $body[0]->errorCode ) {
 
 				if ( strpos( $body[0]->message, 'expired' ) !== false ) {
 
@@ -572,7 +928,7 @@ class WPF_Salesforce {
 			'user-agent' => 'WP Fusion; ' . home_url(),
 			'timeout'    => 20,
 			'headers'    => array(
-				'Authorization' => 'Bearer ' . $access_token,
+				'Authorization' => $this->get_token_type() . ' ' . $access_token,
 				'Content-Type'  => 'application/json',
 				'Accept'        => 'application/json',
 			),

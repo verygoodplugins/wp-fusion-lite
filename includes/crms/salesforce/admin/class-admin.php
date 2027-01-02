@@ -45,6 +45,89 @@ class WPF_Salesforce_Admin {
 		add_filter( 'wpf_configure_settings', array( $this, 'register_settings' ), 10, 2 );
 		add_action( 'validate_field_sf_tag_type', array( $this, 'validate_tag_type' ), 10, 3 );
 		add_filter( 'wpf_get_setting_crm_tag_type', array( $this, 'get_setting_crm_tag_type' ) );
+
+		// Migration to the new connection. Runs after maybe_oauth_complete().
+		add_action( 'admin_init', array( $this, 'handle_migration_requests' ), 2 );
+		add_action( 'admin_notices', array( $this, 'show_migration_notice' ) );
+		add_action( 'wpf_settings_notices', array( $this, 'show_migration_notice' ) );
+	}
+
+	/**
+	 * Starts a migration or hides the notice.
+	 *
+	 * @since 3.48.5
+	 */
+	public function handle_migration_requests() {
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		if ( isset( $_GET['wpf_salesforce_migrate'] ) ) {
+
+			check_admin_referer( 'wpf_salesforce_migrate' );
+
+			// Not wp_fusion()->crm, which strips the URL encoding from results.
+			wp_redirect( $this->crm->get_oauth_url( wp_create_nonce( 'wpf_oauth_' . $this->slug . '_migrate' ), true ) ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
+			exit;
+		}
+
+		if ( isset( $_GET['wpf_salesforce_dismiss'] ) ) {
+
+			check_admin_referer( 'wpf_salesforce_dismiss' );
+
+			set_transient( 'wpf_salesforce_migrate_dismissed', true, WEEK_IN_SECONDS );
+
+			wp_safe_redirect( remove_query_arg( array( 'wpf_salesforce_dismiss', '_wpnonce' ) ) );
+			exit;
+		}
+	}
+
+	/**
+	 * Asks a site on the old connection to migrate.
+	 *
+	 * @since 3.48.5
+	 */
+	public function show_migration_notice() {
+
+		static $shown = false;
+
+		if ( $shown || ! current_user_can( 'manage_options' ) || ! wpf_get_option( 'sf_access_token' ) || $this->crm->is_migrated() || get_transient( 'wpf_salesforce_migrate_dismissed' ) ) {
+			return;
+		}
+
+		$auth_url = apply_filters( 'wpf_salesforce_auth_url', 'https://login.salesforce.com/services/oauth2/token' );
+
+		// Custom apps are managed by their owners.
+		if ( ! in_array( $auth_url, array( 'https://login.salesforce.com/services/oauth2/token', 'https://test.salesforce.com/services/oauth2/token' ), true ) ) {
+			return;
+		}
+
+		$shown = true;
+
+		// Salesforce retires the username and password flow before it enforces the other changes.
+		$deadline = strtotime( wpf_get_option( 'sf_refresh_token' ) ? '2027-03-10 00:00 UTC' : '2027-02-20 00:00 UTC' );
+
+		if ( time() < $deadline ) {
+			// translators: %s is a date.
+			$heading = sprintf( __( 'Your Salesforce connection will stop working on %s.', 'wp-fusion-lite' ), date_i18n( get_option( 'date_format' ), $deadline ) );
+		} else {
+			$heading = __( 'Your Salesforce connection has stopped working.', 'wp-fusion-lite' );
+		}
+
+		$migrate_url = wp_nonce_url( admin_url( 'options-general.php?page=wpf-settings&wpf_salesforce_migrate=1' ), 'wpf_salesforce_migrate' );
+		$dismiss_url = wp_nonce_url( add_query_arg( 'wpf_salesforce_dismiss', '1' ), 'wpf_salesforce_dismiss' );
+
+		echo '<div class="notice notice-error">';
+		echo '<p><strong>' . esc_html( $heading ) . '</strong> ' . esc_html__( 'Salesforce now requires a more secure connection. WP Fusion can switch to it with one approval in Salesforce.', 'wp-fusion-lite' ) . '</p>';
+
+		if ( ! function_exists( 'openssl_pkey_new' ) ) {
+			echo '<p>' . esc_html__( 'Your server is missing the PHP OpenSSL extension, so the connection will not use DPoP. Please ask your host to enable it.', 'wp-fusion-lite' ) . '</p>';
+		}
+
+		echo '<p><a class="button button-primary" href="' . esc_url( $migrate_url ) . '">' . esc_html__( 'Migrate now', 'wp-fusion-lite' ) . '</a> ';
+		echo '<a class="button-link" href="' . esc_url( $dismiss_url ) . '">' . esc_html__( 'Remind me in a week', 'wp-fusion-lite' ) . '</a></p>';
+		echo '</div>';
 	}
 
 
@@ -289,11 +372,20 @@ class WPF_Salesforce_Admin {
 
 		if ( isset( $_GET['code'] ) && isset( $_GET['crm'] ) && 'salesforce' === $_GET['crm'] ) {
 
-			if ( ! WPF_CRM_Base::verify_oauth_return( $this->slug, $this->name ) ) {
+			// The Migrate link sends its own state, which shows where the code came from.
+			$state     = isset( $_GET['wpf_state'] ) ? sanitize_key( $_GET['wpf_state'] ) : '';
+			$migrating = (bool) wp_verify_nonce( $state, 'wpf_oauth_' . $this->slug . '_migrate' );
+
+			if ( ! WPF_CRM_Base::verify_oauth_return( $migrating ? $this->slug . '_migrate' : $this->slug, $this->name ) ) {
 				return;
 			}
 
 			$code = sanitize_text_field( wp_unslash( $_GET['code'] ) );
+
+			if ( $migrating || $this->crm->is_migrated() ) {
+				$this->complete_secure_connection( $code, $migrating );
+				return;
+			}
 
 			$params = array(
 				'body' => array(
@@ -327,6 +419,54 @@ class WPF_Salesforce_Admin {
 		}
 	}
 
+
+	/**
+	 * Finishes a new or migrated connection, with PKCE and DPoP.
+	 *
+	 * @since 3.48.5
+	 *
+	 * @param string $code      The authorization code.
+	 * @param bool   $migrating Whether this is a migration.
+	 */
+	private function complete_secure_connection( $code, $migrating ) {
+
+		// Shows what was sent to Salesforce. A custom connect link may not include the challenge or the key.
+		$authorize_url = $this->crm->get_oauth_url( '', $migrating );
+
+		$params = array(
+			'grant_type'    => 'authorization_code',
+			'client_id'     => $this->crm->client_id,
+			'client_secret' => $this->crm->client_secret,
+			'redirect_uri'  => 'https://wpfusion.com/oauth/?action=wpf_get_salesforce_token&redirect',
+			'code'          => $code,
+		);
+
+		if ( false !== strpos( $authorize_url, 'code_challenge=' ) ) {
+			$params['code_verifier'] = $this->crm->get_code_verifier();
+		}
+
+		$signed = false !== strpos( $authorize_url, 'dpop_jkt=' );
+		$nonce  = '';
+		$body   = $this->crm->request_token( $params, $signed, $nonce, array( 'id', 'instance_url' ) );
+
+		if ( is_wp_error( $body ) ) {
+			WPF_CRM_Base::oauth_return_failed( $this->name, $body );
+			return;
+		}
+
+		$token_type = isset( $body->token_type ) && 0 === strcasecmp( $body->token_type, 'DPoP' ) ? 'DPoP' : 'Bearer';
+
+		wp_fusion()->settings->set( 'sf_id', $body->id );
+		wp_fusion()->settings->set( 'sf_instance_url', $body->instance_url );
+		wp_fusion()->settings->set( 'crm', $this->slug );
+
+		$this->crm->tokens->save( $body->access_token, $body->refresh_token, $token_type, $nonce );
+
+		delete_option( 'wpf_salesforce_code_verifier' );
+
+		wp_safe_redirect( admin_url( 'options-general.php?page=wpf-settings#setup' ) );
+		exit;
+	}
 
 	/**
 	 * Puts a div around the Salesforce configuration section so it can be toggled
@@ -366,7 +506,11 @@ class WPF_Salesforce_Admin {
 
 			$options = array();
 
-			$options['sf_access_token']       = $access_token;
+			// A migrated connection keeps its own token, which may have been refreshed during the test.
+			if ( ! get_option( 'wpf_salesforce_tokens' ) ) {
+				$options['sf_access_token'] = $access_token;
+			}
+
 			$options['sf_instance_url']       = $instance_url;
 			$options['crm']                   = $this->slug;
 			$options['connection_configured'] = true;
