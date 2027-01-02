@@ -67,7 +67,7 @@ class WPF_Salesforce_DPoP {
 	private function get_private_key() {
 
 		// A site can lose the extension after it has connected.
-		if ( ! function_exists( 'openssl_pkey_new' ) ) {
+		if ( ! function_exists( 'openssl_pkey_get_private' ) ) {
 			return '';
 		}
 
@@ -75,6 +75,10 @@ class WPF_Salesforce_DPoP {
 
 		if ( ! empty( $pem ) ) {
 			return $pem;
+		}
+
+		if ( ! function_exists( 'openssl_pkey_new' ) ) {
+			return '';
 		}
 
 		$key = openssl_pkey_new(
